@@ -11,8 +11,8 @@ android {
         applicationId = "rs.android.work"
         minSdk = 26
         targetSdk = 34
-        versionCode = 14
-        versionName = "0.8.0"
+        versionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 14
+        versionName = (project.findProperty("appVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.8.0"
     }
 
     buildTypes {

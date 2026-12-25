@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: '可选：填入版本号（如 v1.0.0）自动发布 Release；留空仅编译 Artifact'
+        description: '可选：填入版本号（如 v0.8.1 或 v1.0.0）自动同步 APK 版本并发布 Release'
         required: false
         type: string
 
@@ -34,15 +34,53 @@ jobs:
         uses: gradle/actions/setup-gradle@v3
 
       - name: Build installable APK
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF: ${{ github.ref }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           chmod +x gradlew
+
+          VERSION_ARGS=()
+          TAG=""
+          if [[ "$REF" == refs/tags/v* ]]; then
+            TAG="$REF_NAME"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$INPUT_TAG" ]]; then
+            TAG="$INPUT_TAG"
+          fi
+
+          if [ -n "$TAG" ]; then
+            case "$TAG" in
+              *[!A-Za-z0-9._-]*)
+                echo "Invalid release tag: $TAG" >&2
+                exit 1
+                ;;
+            esac
+            VER_NAME="${TAG#v}"
+            if [[ "$VER_NAME" =~ ^([0-9]+)\.([0-9]+)(\.([0-9]+))? ]]; then
+              MAJ=$((10#${BASH_REMATCH[1]}))
+              MIN=$((10#${BASH_REMATCH[2]}))
+              PAT=$((10#${BASH_REMATCH[4]:-0}))
+              if [ "$MIN" -lt 100 ] && [ "$PAT" -lt 100 ]; then
+                VER_CODE=$((MAJ * 10000 + MIN * 100 + PAT))
+                VERSION_ARGS+=("-PappVersionCode=$VER_CODE" "-PappVersionName=$VER_NAME")
+                echo "Syncing Android version: versionName=$VER_NAME, versionCode=$VER_CODE"
+              else
+                echo "WARN: minor/patch >= 100 in $TAG, keeping default versionCode"
+              fi
+            else
+              echo "WARN: non-numeric tag $TAG, keeping default versionCode/versionName"
+            fi
+          fi
+
           rm -rf dist && mkdir -p dist
-          if ./gradlew assembleRelease --stacktrace && [ -f app/build/outputs/apk/release/app-release.apk ]; then
+          if ./gradlew assembleRelease "${VERSION_ARGS[@]}" --stacktrace && [ -f app/build/outputs/apk/release/app-release.apk ]; then
             cp -f app/build/outputs/apk/release/app-release.apk dist/app-release.apk
             echo "Using signed release APK"
           else
-            ./gradlew assembleDebug --stacktrace
+            ./gradlew assembleDebug "${VERSION_ARGS[@]}" --stacktrace
             cp -f app/build/outputs/apk/debug/app-debug.apk dist/app-debug.apk
             echo "Using debug-signed APK (installable without release keystore)"
           fi
