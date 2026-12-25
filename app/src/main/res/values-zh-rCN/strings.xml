@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">模块工具箱</string>
-    <string name="app_title">模块工具箱 v0.8.0</string>
+    <string name="app_title">模块工具箱</string>
     <string name="tab_home">主页</string>
     <string name="tab_modules">模块</string>
     <string name="tab_app_access">App 授权</string>

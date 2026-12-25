@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Modules Toolbox</string>
-    <string name="app_title">Modules Toolbox v0.8.0</string>
+    <string name="app_title">Modules Toolbox</string>
     <string name="tab_home">Home</string>
     <string name="tab_modules">Modules</string>
     <string name="tab_app_access">App Access</string>
