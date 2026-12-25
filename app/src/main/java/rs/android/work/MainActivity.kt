@@ -1,0 +1,1346 @@
+package rs.android.work
+
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+
+private val KsuDarkScheme = darkColorScheme(
+    primary = Color(0xFF90CAF9),
+    onPrimary = Color(0xFF003258),
+    primaryContainer = Color(0xFF1E3A5F),
+    onPrimaryContainer = Color(0xFFD1E4FF),
+    secondary = Color(0xFFA5D6A7),
+    background = Color(0xFF101216),
+    surface = Color(0xFF181B20),
+    surfaceVariant = Color(0xFF22262E),
+    onBackground = Color(0xFFE6E8EC),
+    onSurface = Color(0xFFE6E8EC)
+)
+
+private data class WebUiTarget(
+    val title: String,
+    val moduleId: String,
+    val localDir: File
+)
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            MaterialTheme(colorScheme = KsuDarkScheme) {
+                Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    ModulesToolboxApp()
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ModulesToolboxApp() {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+
+    var currentTab by remember { mutableIntStateOf(0) }
+    var busyText by remember { mutableStateOf<String?>(null) }
+    var isRefreshing by remember { mutableStateOf(false) }
+    val isBusy = busyText != null
+
+    var suOk by remember { mutableStateOf(false) }
+    var suPath by remember { mutableStateOf("") }
+    var suMessage by remember { mutableStateOf(context.getString(R.string.su_probing)) }
+    var showManualSuDialog by remember { mutableStateOf(false) }
+    var manualSuInput by remember { mutableStateOf(RootShell.getSavedManualSu(context).ifEmpty { "/system/bin/su" }) }
+    var manualSuReason by remember { mutableStateOf("") }
+
+    var rzStatus by remember { mutableStateOf<RzStatus?>(null) }
+    var statusError by remember { mutableStateOf("") }
+    var modules by remember { mutableStateOf<List<ModuleItem>>(emptyList()) }
+    var pendingReboot by remember { mutableStateOf(false) }
+    var settingsDirty by remember { mutableStateOf(false) }
+    var logsText by remember { mutableStateOf("") }
+    var autoModScripts by remember { mutableStateOf(RzManager.getAutoModScripts(context)) }
+    var coreMode by remember { mutableStateOf(RzManager.getCoreMode(context)) }
+    var vfsMode by remember { mutableStateOf(RzManager.getVfsMode(context)) }
+    var seMode by remember { mutableStateOf(RzManager.getSeMode(context)) }
+    var xpHide by remember { mutableStateOf(RzManager.getXpHide(context)) }
+
+    var showSoftRebootConfirm by remember { mutableStateOf(false) }
+    var showPowerMenu by remember { mutableStateOf(false) }
+    var showTerminal by remember { mutableStateOf(false) }
+    var rebootConfirm by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var webUiTarget by remember { mutableStateOf<WebUiTarget?>(null) }
+    var outputDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var uninstallTarget by remember { mutableStateOf<ModuleItem?>(null) }
+    var suMgrStatus by remember { mutableStateOf(SuMgrStatus()) }
+    var suLoading by remember { mutableStateOf(false) }
+    var suApps by remember { mutableStateOf<List<SuAppItem>>(emptyList()) }
+    var suSearch by remember { mutableStateOf("") }
+    var suShowSystem by remember { mutableStateOf(false) }
+
+    fun refreshAll(alsoModules: Boolean = (currentTab == 1), showToast: Boolean = false) {
+        if (isRefreshing) return
+        scope.launch {
+            isRefreshing = true
+            try {
+                val (st, err) = withContext(Dispatchers.IO) { RzManager.fetchStatus(context) }
+                rzStatus = st
+                statusError = err
+                if (alsoModules) {
+                    modules = withContext(Dispatchers.IO) { RzManager.listModules(context) }
+                }
+                if (showToast) {
+                    Toast.makeText(
+                        context,
+                        if (err.isBlank()) context.getString(R.string.refreshed)
+                        else context.getString(R.string.refresh_failed, err),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            } finally {
+                isRefreshing = false
+            }
+        }
+    }
+
+    val zipPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null || isBusy) return@rememberLauncherForActivityResult
+        scope.launch {
+            val active = AtomicBoolean(true)
+            busyText = context.getString(R.string.install_reading)
+            try {
+                val ir = withContext(Dispatchers.IO) {
+                    RzManager.installModuleZip(context, uri) { msg ->
+                        scope.launch(Dispatchers.Main) {
+                            if (active.get()) busyText = msg
+                        }
+                    }
+                }
+                if (ir.result.code == 0) {
+                    pendingReboot = true
+                    Toast.makeText(
+                        context,
+                        context.getString(R.string.install_done, ir.modName.ifBlank { ir.modId }),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    val body = (ir.result.stdout + if (ir.result.stderr.isNotBlank()) "\n${ir.result.stderr}" else "").trim()
+                    outputDialog = context.getString(R.string.install_failed) to body.ifBlank { "exit=${ir.result.code}" }
+                }
+            } finally {
+                active.set(false)
+                busyText = null
+            }
+            refreshAll(alsoModules = true)
+        }
+    }
+
+    fun executeSoftReboot() {
+        if (isBusy) return
+        scope.launch {
+            busyText = context.getString(R.string.soft_reboot_preparing)
+            try {
+                val r = withContext(Dispatchers.IO) { RzManager.softReboot(context) }
+                if (r.code == 0) {
+                    pendingReboot = false
+                    settingsDirty = false
+                    Toast.makeText(context, context.getString(R.string.soft_reboot_started), Toast.LENGTH_SHORT).show()
+                } else {
+                    val body = (r.stdout + if (r.stderr.isNotBlank()) "\n${r.stderr}" else "").trim()
+                    outputDialog = context.getString(R.string.soft_reboot_failed) to body.ifBlank { "exit=${r.code}" }
+                }
+            } finally {
+                busyText = null
+            }
+        }
+    }
+
+    fun executeHardwareReboot(label: String, target: String) {
+        if (isBusy) return
+        scope.launch {
+            busyText = context.getString(R.string.reboot_busy, label)
+            val r = try {
+                withContext(Dispatchers.IO) { RzManager.rebootDevice(target) }
+            } finally {
+                busyText = null
+            }
+            if (r.code != 0) {
+                val body = (r.stdout + if (r.stderr.isNotBlank()) "\n${r.stderr}" else "").trim()
+                outputDialog = context.getString(R.string.reboot_failed, label) to body.ifBlank { "exit=${r.code}" }
+            }
+        }
+    }
+
+    fun openModuleWebUi(m: ModuleItem) {
+        if (isBusy) return
+        scope.launch {
+            busyText = context.getString(R.string.webui_loading, m.name)
+            val dir = try {
+                withContext(Dispatchers.IO) { RzManager.stageModuleWebroot(context, m.id) }
+            } finally {
+                busyText = null
+            }
+            if (dir != null) webUiTarget = WebUiTarget(m.name, m.id, dir)
+            else Toast.makeText(context, context.getString(R.string.webui_not_found), Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun runAutoSuProbe() {
+        if (isBusy) return
+        scope.launch {
+            busyText = context.getString(R.string.su_auto_probing)
+            val res = try {
+                withContext(Dispatchers.IO) { RootShell.autoProbe(context, 8000L) }
+            } finally {
+                busyText = null
+            }
+            if (res.state == SuProbeState.OK) {
+                suOk = true
+                suPath = res.suPath ?: ""
+                suMessage = res.detail
+                refreshAll(alsoModules = true)
+            } else {
+                suOk = false
+                suMessage = if (res.state == SuProbeState.TIMEOUT) {
+                    context.getString(R.string.su_auto_timeout)
+                } else {
+                    context.getString(R.string.su_denied)
+                }
+                manualSuReason = if (res.state == SuProbeState.TIMEOUT) {
+                    context.getString(R.string.su_timeout_reason, res.detail)
+                } else {
+                    context.getString(R.string.su_denied_reason, res.detail)
+                }
+                showManualSuDialog = true
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) { runAutoSuProbe() }
+
+    if (showTerminal) {
+        TerminalScreen(onClose = { showTerminal = false })
+        return
+    }
+
+    webUiTarget?.let { target ->
+        WebUiScreen(title = target.title, moduleId = target.moduleId, localDir = target.localDir, onClose = { webUiTarget = null })
+        return
+    }
+
+    outputDialog?.let { (title, content) ->
+        AlertDialog(
+            onDismissRequest = { outputDialog = null },
+            title = { Text(title) },
+            text = {
+                SelectionContainer {
+                    Text(
+                        content,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        modifier = Modifier
+                            .heightIn(max = 360.dp)
+                            .verticalScroll(rememberScrollState())
+                            .horizontalScroll(rememberScrollState())
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    clipboard.setText(AnnotatedString(content))
+                    Toast.makeText(context, context.getString(R.string.copied), Toast.LENGTH_SHORT).show()
+                }) { Text(stringResource(R.string.copy)) }
+            },
+            confirmButton = { Button(onClick = { outputDialog = null }) { Text(stringResource(R.string.ok)) } }
+        )
+    }
+
+    rebootConfirm?.let { (label, target) ->
+        AlertDialog(
+            onDismissRequest = { rebootConfirm = null },
+            title = { Text(stringResource(R.string.reboot_confirm_title, label)) },
+            text = { Text(stringResource(R.string.reboot_confirm_msg, label)) },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        rebootConfirm = null
+                        executeHardwareReboot(label, target)
+                    }
+                ) { Text(stringResource(R.string.confirm_exec)) }
+            },
+            dismissButton = { TextButton(onClick = { rebootConfirm = null }) { Text(stringResource(R.string.cancel)) } }
+        )
+    }
+
+    uninstallTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { uninstallTarget = null },
+            title = { Text(stringResource(R.string.uninstall_title)) },
+            text = { Text(stringResource(R.string.uninstall_msg, target.name, target.id)) },
+            confirmButton = {
+                Button(
+                    enabled = !isBusy,
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        uninstallTarget = null
+                        scope.launch {
+                            busyText = context.getString(R.string.uninstall_busy, target.id)
+                            try {
+                                val r = withContext(Dispatchers.IO) { RzManager.uninstallModule(context, target.id) }
+                                if (r.code == 0) {
+                                    pendingReboot = true
+                                    Toast.makeText(context, context.getString(R.string.uninstall_done, target.name), Toast.LENGTH_SHORT).show()
+                                } else {
+                                    outputDialog = context.getString(R.string.uninstall_failed) to (r.stdout + "\n" + r.stderr).trim()
+                                }
+                            } finally {
+                                busyText = null
+                            }
+                            refreshAll(alsoModules = true)
+                        }
+                    }
+                ) { Text(stringResource(R.string.uninstall_confirm)) }
+            },
+            dismissButton = { TextButton(onClick = { uninstallTarget = null }) { Text(stringResource(R.string.cancel)) } }
+        )
+    }
+
+    if (showManualSuDialog) {
+        AlertDialog(
+            onDismissRequest = { showManualSuDialog = false },
+            title = { Text(stringResource(R.string.su_dialog_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (manualSuReason.isNotEmpty()) Text(manualSuReason, style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(
+                        value = manualSuInput,
+                        onValueChange = { manualSuInput = it },
+                        singleLine = true,
+                        label = { Text(stringResource(R.string.su_path_label)) },
+                        placeholder = { Text("/system/bin/su") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = { manualSuInput = "/system/bin/su" }) { Text("/system/bin/su") }
+                        TextButton(onClick = { manualSuInput = "/system/xbin/su" }) { Text("/system/xbin/su") }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isBusy,
+                    onClick = {
+                        val target = manualSuInput.trim()
+                        showManualSuDialog = false
+                        scope.launch {
+                            busyText = context.getString(R.string.su_validating, target)
+                            val r = try {
+                                withContext(Dispatchers.IO) { RootShell.probeSuPath(target, 8000L) }
+                            } finally {
+                                busyText = null
+                            }
+                            if (r.state == SuProbeState.OK) {
+                                RootShell.saveManualSu(context, target)
+                                suOk = true; suPath = target; suMessage = r.detail
+                                Toast.makeText(context, context.getString(R.string.su_saved_toast, target), Toast.LENGTH_SHORT).show()
+                                refreshAll(alsoModules = true)
+                            } else {
+                                suOk = false
+                                manualSuReason = context.getString(R.string.su_verify_failed, r.detail)
+                                showManualSuDialog = true
+                            }
+                        }
+                    }
+                ) { Text(stringResource(R.string.su_verify_save)) }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        showManualSuDialog = false
+                        RootShell.clearSavedManualSu(context)
+                        runAutoSuProbe()
+                    }) { Text(stringResource(R.string.su_auto_retry)) }
+                    TextButton(onClick = { showManualSuDialog = false }) { Text(stringResource(R.string.cancel)) }
+                }
+            }
+        )
+    }
+
+    if (showSoftRebootConfirm) {
+        AlertDialog(
+            onDismissRequest = { showSoftRebootConfirm = false },
+            title = { Text(stringResource(R.string.soft_reboot_title)) },
+            text = {
+                val scriptTip = if (autoModScripts) stringResource(R.string.soft_reboot_script_tip) else ""
+                Text(stringResource(R.string.soft_reboot_msg, scriptTip))
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showSoftRebootConfirm = false
+                    executeSoftReboot()
+                }) { Text(stringResource(R.string.soft_reboot_confirm)) }
+            },
+            dismissButton = { TextButton(onClick = { showSoftRebootConfirm = false }) { Text(stringResource(R.string.cancel)) } }
+        )
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(stringResource(R.string.app_title), fontWeight = FontWeight.SemiBold) },
+                actions = {
+                    if (suOk) {
+                        val lblReboot = stringResource(R.string.reboot_system)
+                        val lblFb = stringResource(R.string.reboot_fastboot)
+                        val lblFbd = stringResource(R.string.reboot_fastbootd)
+                        val lblRec = stringResource(R.string.reboot_recovery)
+                        val lblEdl = stringResource(R.string.reboot_edl)
+                        Box {
+                            IconButton(enabled = !isBusy, onClick = { showPowerMenu = true }) {
+                                Icon(Icons.Rounded.PowerSettingsNew, contentDescription = stringResource(R.string.cd_quick_reboot))
+                            }
+                            DropdownMenu(expanded = showPowerMenu, onDismissRequest = { showPowerMenu = false }) {
+                                DropdownMenuItem(
+                                    text = { Text(lblReboot) },
+                                    leadingIcon = { Icon(Icons.Rounded.RestartAlt, null) },
+                                    onClick = { showPowerMenu = false; rebootConfirm = lblReboot to "" }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.reboot_soft)) },
+                                    enabled = rzStatus?.monitorRunning == true,
+                                    leadingIcon = { Icon(Icons.Rounded.Refresh, null) },
+                                    onClick = { showPowerMenu = false; showSoftRebootConfirm = true }
+                                )
+                                HorizontalDivider()
+                                DropdownMenuItem(
+                                    text = { Text(lblFb) },
+                                    leadingIcon = { Icon(Icons.Rounded.SettingsInputComponent, null) },
+                                    onClick = { showPowerMenu = false; rebootConfirm = lblFb to "bootloader" }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(lblFbd) },
+                                    leadingIcon = { Icon(Icons.Rounded.Build, null) },
+                                    onClick = { showPowerMenu = false; rebootConfirm = lblFbd to "fastboot" }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(lblRec) },
+                                    leadingIcon = { Icon(Icons.Rounded.MedicalServices, null) },
+                                    onClick = { showPowerMenu = false; rebootConfirm = lblRec to "recovery" }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(lblEdl) },
+                                    leadingIcon = { Icon(Icons.Rounded.Memory, null) },
+                                    onClick = { showPowerMenu = false; rebootConfirm = lblEdl to "edl" }
+                                )
+                            }
+                        }
+                    }
+                }
+            )
+        },
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    selected = currentTab == 0,
+                    onClick = { currentTab = 0; if (suOk) refreshAll() },
+                    icon = { Icon(Icons.Rounded.Home, contentDescription = null) },
+                    label = { Text(stringResource(R.string.tab_home)) }
+                )
+                NavigationBarItem(
+                    selected = currentTab == 1,
+                    onClick = { currentTab = 1; if (suOk) refreshAll(alsoModules = true) },
+                    icon = { Icon(Icons.Rounded.Extension, contentDescription = null) },
+                    label = { Text(stringResource(R.string.tab_modules)) }
+                )
+                NavigationBarItem(
+                    selected = currentTab == 2,
+                    onClick = {
+                        currentTab = 2
+                        if (suOk && !suLoading) {
+                            scope.launch {
+                                suLoading = true
+                                try {
+                                    val st = withContext(Dispatchers.IO) { RzManager.fetchSuStatus(context) }
+                                    suMgrStatus = st
+                                    suApps = withContext(Dispatchers.IO) {
+                                        RzManager.listInstalledAppsForSu(context, st.allowUids, suShowSystem)
+                                    }
+                                } finally {
+                                    suLoading = false
+                                }
+                            }
+                        }
+                    },
+                    icon = { Icon(Icons.Rounded.AdminPanelSettings, contentDescription = null) },
+                    label = { Text(stringResource(R.string.tab_app_access)) }
+                )
+                NavigationBarItem(
+                    selected = currentTab == 3,
+                    onClick = {
+                        currentTab = 3
+                        if (suOk) {
+                            refreshAll()
+                            scope.launch { logsText = withContext(Dispatchers.IO) { RzManager.fetchLogs(context) } }
+                        }
+                    },
+                    icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
+                    label = { Text(stringResource(R.string.tab_settings)) }
+                )
+            }
+        }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (busyText != null) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Text(busyText ?: "", style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+
+            when (currentTab) {
+                0 -> HomeTab(
+                    suOk = suOk,
+                    suPath = suPath,
+                    suMessage = suMessage,
+                    isBusy = isBusy,
+                    isRefreshing = isRefreshing,
+                    settingsDirty = settingsDirty,
+                    status = rzStatus,
+                    statusError = statusError,
+                    onOpenManualSu = {
+                        manualSuReason = context.getString(R.string.su_manual_reason)
+                        showManualSuDialog = true
+                    },
+                    onAutoRetrySu = { runAutoSuProbe() },
+                    onRefreshStatus = { refreshAll(alsoModules = true, showToast = true) },
+                    onStartCore = {
+                        if (isBusy) return@HomeTab
+                        scope.launch {
+                            val active = AtomicBoolean(true)
+                            busyText = context.getString(R.string.start_preparing)
+                            try {
+                                val r = withContext(Dispatchers.IO) {
+                                    RzManager.startCore(context) { msg ->
+                                        scope.launch(Dispatchers.Main) {
+                                            if (active.get()) busyText = msg
+                                        }
+                                    }
+                                }
+                                if (r.code == 0) {
+                                    settingsDirty = false
+                                    Toast.makeText(
+                                        context,
+                                        r.stdout.lines().lastOrNull().orEmpty().ifBlank { context.getString(R.string.start_done) },
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                } else {
+                                    val body = (r.stdout + if (r.stderr.isNotBlank()) "\n${r.stderr}" else "").trim()
+                                    outputDialog = context.getString(R.string.start_failed) to body.ifBlank { "exit=${r.code}" }
+                                }
+                            } finally {
+                                active.set(false)
+                                busyText = null
+                            }
+                            refreshAll(alsoModules = true)
+                        }
+                    },
+                    onSoftReboot = { if (!isBusy) showSoftRebootConfirm = true }
+                )
+
+                1 -> ModulesTab(
+                    suOk = suOk,
+                    isBusy = isBusy,
+                    vfsMode = vfsMode,
+                    modules = modules,
+                    loadedIds = rzStatus?.loadedModules?.toSet() ?: emptySet(),
+                    pendingReboot = pendingReboot || settingsDirty,
+                    canSoftReboot = rzStatus?.zfTypeOk == true && rzStatus?.monitorRunning == true,
+                    onSoftReboot = { if (!isBusy) showSoftRebootConfirm = true },
+                    onInstallZip = { if (!isBusy) zipPicker.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) },
+                    onOpenTerminal = { if (!isBusy) showTerminal = true },
+                    onToggle = { m, enable ->
+                        if (isBusy) return@ModulesTab
+                        scope.launch {
+                            busyText = context.getString(
+                                if (enable) R.string.toggle_enabling else R.string.toggle_disabling,
+                                m.id
+                            )
+                            try {
+                                val r = withContext(Dispatchers.IO) { RzManager.toggleModule(context, m.id, enable) }
+                                if (r.code == 0) pendingReboot = true
+                                Toast.makeText(context, r.stdout.ifBlank { r.stderr }, Toast.LENGTH_SHORT).show()
+                            } finally {
+                                busyText = null
+                            }
+                            refreshAll(alsoModules = true)
+                        }
+                    },
+                    onAction = { m ->
+                        if (isBusy) return@ModulesTab
+                        scope.launch {
+                            busyText = context.getString(R.string.action_running, m.id)
+                            val r = try {
+                                withContext(Dispatchers.IO) { RzManager.runAction(context, m.id) }
+                            } finally {
+                                busyText = null
+                            }
+                            outputDialog = context.getString(R.string.action_title, m.name) to (r.stdout + "\n" + r.stderr).trim().ifBlank { "exit=${r.code}" }
+                        }
+                    },
+                    onOpenWebUi = { m -> openModuleWebUi(m) },
+                    onInstallManager = { m ->
+                        if (isBusy) return@ModulesTab
+                        scope.launch {
+                            busyText = context.getString(R.string.mgr_installing, m.name)
+                            val r = try {
+                                withContext(Dispatchers.IO) { RzManager.installManagerApk(context, m.id) }
+                            } finally {
+                                busyText = null
+                            }
+                            if (r.code == 0) Toast.makeText(context, context.getString(R.string.mgr_installed), Toast.LENGTH_SHORT).show()
+                            else outputDialog = context.getString(R.string.mgr_failed) to (r.stdout + "\n" + r.stderr).trim()
+                        }
+                    },
+                    onRunSingleScripts = { m ->
+                        if (isBusy) return@ModulesTab
+                        scope.launch {
+                            busyText = context.getString(R.string.script_running_one, m.id)
+                            val r = try {
+                                withContext(Dispatchers.IO) { RzManager.runModScripts(context, m.id) }
+                            } finally {
+                                busyText = null
+                            }
+                            outputDialog = context.getString(R.string.script_output_title, m.name) to (r.stdout + "\n" + r.stderr).trim()
+                        }
+                    },
+                    onViewSepolicy = { m ->
+                        scope.launch {
+                            val txt = withContext(Dispatchers.IO) { RzManager.readModuleSepolicy(context, m.id) }
+                            outputDialog = "${m.name} sepolicy.rule" to txt
+                        }
+                    },
+                    onViewSvcLog = { m ->
+                        scope.launch {
+                            val txt = withContext(Dispatchers.IO) { RzManager.readModuleSvcLog(context, m.id) }
+                            outputDialog = context.getString(R.string.script_output_title, m.name) to txt
+                        }
+                    },
+                    onUninstall = { m -> if (!isBusy) uninstallTarget = m }
+                )
+
+                2 -> AppAccessTab(
+                    suOk = suOk,
+                    isBusy = isBusy || suLoading,
+                    status = suMgrStatus,
+                    apps = suApps,
+                    searchQuery = suSearch,
+                    showSystem = suShowSystem,
+                    onSearchChange = { suSearch = it },
+                    onToggleShowSystem = { show ->
+                        suShowSystem = show
+                        scope.launch {
+                            suApps = withContext(Dispatchers.IO) {
+                                RzManager.listInstalledAppsForSu(context, suMgrStatus.allowUids, show)
+                            }
+                        }
+                    },
+                    onRefresh = {
+                        if (suLoading) return@AppAccessTab
+                        scope.launch {
+                            suLoading = true
+                            try {
+                                val st = withContext(Dispatchers.IO) { RzManager.fetchSuStatus(context) }
+                                suMgrStatus = st
+                                suApps = withContext(Dispatchers.IO) {
+                                    RzManager.listInstalledAppsForSu(context, st.allowUids, suShowSystem)
+                                }
+                                Toast.makeText(context, context.getString(R.string.refreshed), Toast.LENGTH_SHORT).show()
+                            } finally {
+                                suLoading = false
+                            }
+                        }
+                    },
+                    onToggleApp = { app, allow ->
+                        if (isBusy) return@AppAccessTab
+                        scope.launch {
+                            busyText = context.getString(R.string.su_mgr_updating)
+                            try {
+                                val nextUids = if (allow) suMgrStatus.allowUids + app.uid else suMgrStatus.allowUids - app.uid
+                                val r = withContext(Dispatchers.IO) { RzManager.setSuAllowedUids(context, nextUids) }
+                                if (r.code == 0) {
+                                    val st = withContext(Dispatchers.IO) { RzManager.fetchSuStatus(context) }
+                                    suMgrStatus = st
+                                    suApps = withContext(Dispatchers.IO) {
+                                        RzManager.listInstalledAppsForSu(context, st.allowUids, suShowSystem)
+                                    }
+                                } else {
+                                    val body = (r.stdout + if (r.stderr.isNotBlank()) "\n${r.stderr}" else "").trim()
+                                    outputDialog = context.getString(R.string.su_mgr_toggle_failed) to body.ifBlank { "exit=${r.code}" }
+                                }
+                            } finally {
+                                busyText = null
+                            }
+                        }
+                    }
+                )
+
+                3 -> SettingsTab(
+                    suOk = suOk,
+                    suPath = suPath,
+                    coreMode = coreMode,
+                    seMode = seMode,
+                    vfsMode = vfsMode,
+                    xpHide = xpHide,
+                    vfsLoaded = rzStatus?.vfsLoaded == true,
+                    seModeActive = rzStatus?.seModeActive ?: "off",
+                    settingsDirty = settingsDirty && rzStatus?.monitorRunning == true,
+                    pid1BridgeActive = (rzStatus?.pid1Bridge ?: 0) > 0,
+                    autoModScripts = autoModScripts,
+                    logsText = logsText,
+                    onSoftReboot = { if (!isBusy) showSoftRebootConfirm = true },
+                    onChangeCoreMode = { m ->
+                        if (coreMode != m) {
+                            coreMode = m
+                            RzManager.setCoreMode(context, m)
+                            settingsDirty = true
+                        }
+                        val tip = if (m == "ptrace" && (rzStatus?.pid1Bridge ?: 0) > 0) {
+                            context.getString(R.string.toast_ptrace_reboot)
+                        } else {
+                            val modeLabel = context.getString(if (m == "agent") R.string.chip_agent else R.string.chip_ptrace)
+                            context.getString(R.string.toast_mode_switched, modeLabel)
+                        }
+                        Toast.makeText(context, tip, Toast.LENGTH_LONG).show()
+                    },
+                    onChangeSeMode = { sm ->
+                        if (seMode != sm) {
+                            seMode = sm
+                            RzManager.setSeMode(context, sm)
+                            settingsDirty = true
+                        }
+                        Toast.makeText(context, context.getString(R.string.toast_se_mode_switched, sm), Toast.LENGTH_SHORT).show()
+                    },
+                    onToggleXpHide = { enabled ->
+                        xpHide = enabled
+                        RzManager.setXpHide(context, enabled)
+                        settingsDirty = true
+                        Toast.makeText(
+                            context,
+                            context.getString(if (enabled) R.string.toast_xp_hide_on else R.string.toast_xp_hide_off),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    },
+                    onChangeVfsMode = { vm ->
+                        if (vfsMode != vm) {
+                            vfsMode = vm
+                            RzManager.setVfsMode(context, vm)
+                            settingsDirty = true
+                        }
+                        val resId = when (vm) {
+                            "overlay" -> R.string.toast_vfs_ofs
+                            "both" -> R.string.toast_vfs_both
+                            else -> R.string.toast_vfs_vfs
+                        }
+                        Toast.makeText(context, context.getString(resId), Toast.LENGTH_SHORT).show()
+                    },
+                    onToggleAutoModScripts = { autoModScripts = it; RzManager.setAutoModScripts(context, it) },
+                    onChangeSu = {
+                        manualSuReason = context.getString(R.string.su_change_reason)
+                        showManualSuDialog = true
+                    },
+                    onRefreshLogs = {
+                        scope.launch { logsText = withContext(Dispatchers.IO) { RzManager.fetchLogs(context) } }
+                    },
+                    onCopyLogs = {
+                        if (logsText.isNotBlank()) {
+                            clipboard.setText(AnnotatedString(logsText))
+                            Toast.makeText(context, context.getString(R.string.copied), Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeTab(
+    suOk: Boolean,
+    suPath: String,
+    suMessage: String,
+    isBusy: Boolean,
+    isRefreshing: Boolean,
+    settingsDirty: Boolean,
+    status: RzStatus?,
+    statusError: String,
+    onOpenManualSu: () -> Unit,
+    onAutoRetrySu: () -> Unit,
+    onRefreshStatus: () -> Unit,
+    onStartCore: () -> Unit,
+    onSoftReboot: () -> Unit
+) {
+    val isRunning = status?.monitorRunning == true
+    val cardColor = when {
+        status?.injected == true -> Color(0xFF1B3A2B)
+        isRunning -> MaterialTheme.colorScheme.primaryContainer
+        suOk -> MaterialTheme.colorScheme.surfaceVariant
+        else -> Color(0xFF3E2723)
+    }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = cardColor)
+    ) {
+        Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Icon(
+                    imageVector = when {
+                        status?.injected == true -> Icons.Rounded.CheckCircle
+                        suOk -> Icons.Rounded.Security
+                        else -> Icons.Rounded.Warning
+                    },
+                    contentDescription = null,
+                    modifier = Modifier.size(34.dp)
+                )
+                Column {
+                    val ver = status?.coreVer.orEmpty()
+                    Text(
+                        text = when {
+                            status?.injected == true -> if (ver.isNotEmpty()) {
+                                stringResource(R.string.status_running_ver, ver)
+                            } else {
+                                stringResource(R.string.status_running_plain)
+                            }
+                            isRunning -> if (ver.isNotEmpty()) {
+                                stringResource(R.string.status_ready_ver, ver)
+                            } else {
+                                stringResource(R.string.status_ready_plain)
+                            }
+                            suOk -> stringResource(R.string.su_connected)
+                            else -> stringResource(R.string.su_not_connected)
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (suOk) "su: $suPath" else suMessage,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+            if (!suOk) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(enabled = !isBusy, onClick = onAutoRetrySu) { Text(stringResource(R.string.su_auto_retry)) }
+                    OutlinedButton(enabled = !isBusy, onClick = onOpenManualSu) { Text(stringResource(R.string.su_manual_btn)) }
+                }
+            }
+        }
+    }
+
+    if (suOk) {
+        if (settingsDirty && isRunning) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF3E3018))
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(stringResource(R.string.banner_settings_dirty), color = Color(0xFFFFD54F), style = MaterialTheme.typography.bodySmall)
+                    TextButton(enabled = !isBusy, onClick = onSoftReboot) {
+                        Text(stringResource(R.string.btn_soft_reboot_now), color = Color(0xFFFFD54F), fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(stringResource(R.string.core_control), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                if (isRunning) {
+                    Button(onClick = onSoftReboot, enabled = !isBusy, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Rounded.RestartAlt, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.btn_soft_reboot), maxLines = 1)
+                    }
+                } else {
+                    Button(onClick = onStartCore, enabled = !isBusy, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.btn_start_core), maxLines = 1)
+                    }
+                }
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(stringResource(R.string.env_and_status), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    TextButton(
+                        onClick = onRefreshStatus,
+                        enabled = !isBusy && !isRefreshing,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        if (isRefreshing) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(16.dp))
+                        }
+                        Spacer(Modifier.width(4.dp))
+                        Text(stringResource(R.string.refresh), fontSize = 12.sp)
+                    }
+                }
+                if (statusError.isNotEmpty()) {
+                    Text(statusError, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+                status?.let { s ->
+                    val modeText = when (s.runMode) {
+                        "Agent" -> stringResource(R.string.chip_agent)
+                        "Ptrace" -> stringResource(R.string.chip_ptrace)
+                        "Stopped" -> stringResource(R.string.val_not_running)
+                        else -> s.runMode
+                    }
+                    val mountText = when (s.mountActive) {
+                        "vfs" -> stringResource(R.string.chip_vfs)
+                        "overlay" -> stringResource(R.string.chip_ofs)
+                        "both" -> stringResource(R.string.chip_vfs_ofs)
+                        else -> stringResource(R.string.val_none)
+                    }
+                    val stealthText = when (s.seModeActive) {
+                        "bl_fast" -> "bl_fast"
+                        "kprobe" -> "kprobe"
+                        else -> stringResource(R.string.val_none)
+                    }
+
+                    InfoRow(stringResource(R.string.row_kernel), s.kernel)
+                    InfoRow(stringResource(R.string.row_su_ctx), s.ctx)
+                    InfoRow(
+                        stringResource(R.string.row_core_domain),
+                        if (s.coreDomain.isNotEmpty()) s.coreDomain
+                        else if (s.zfTypeOk) stringResource(R.string.val_rs_core_ready)
+                        else stringResource(R.string.val_not_applied)
+                    )
+                    InfoRow(stringResource(R.string.row_selinux), "${s.selinux} (enf=${s.enforcing} seq=${s.seq} pload=${s.policyload})")
+                    InfoRow(stringResource(R.string.row_run_mode), modeText)
+                    InfoRow(stringResource(R.string.row_mount_mode), mountText)
+                    InfoRow(stringResource(R.string.row_mount_stealth), stealthText)
+                    InfoRow(
+                        stringResource(R.string.row_monitor),
+                        if (s.monitorRunning) stringResource(R.string.val_running_pid, s.monitorPid)
+                        else stringResource(R.string.val_not_running)
+                    )
+                    InfoRow(
+                        stringResource(R.string.row_zygiskd),
+                        if (s.daemon64Pid.isNotEmpty()) stringResource(R.string.val_running_pid, s.daemon64Pid)
+                        else stringResource(R.string.val_not_running)
+                    )
+                    InfoRow(
+                        stringResource(R.string.row_zygote64),
+                        if (s.z64Injected) stringResource(R.string.val_injected_pid, s.zygote64Pid)
+                        else stringResource(R.string.val_not_injected)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ModulesTab(
+    suOk: Boolean,
+    isBusy: Boolean,
+    vfsMode: String,
+    modules: List<ModuleItem>,
+    loadedIds: Set<String>,
+    pendingReboot: Boolean,
+    canSoftReboot: Boolean,
+    onSoftReboot: () -> Unit,
+    onInstallZip: () -> Unit,
+    onOpenTerminal: () -> Unit,
+    onToggle: (ModuleItem, Boolean) -> Unit,
+    onAction: (ModuleItem) -> Unit,
+    onOpenWebUi: (ModuleItem) -> Unit,
+    onInstallManager: (ModuleItem) -> Unit,
+    onRunSingleScripts: (ModuleItem) -> Unit,
+    onViewSepolicy: (ModuleItem) -> Unit,
+    onViewSvcLog: (ModuleItem) -> Unit,
+    onUninstall: (ModuleItem) -> Unit
+) {
+    if (!suOk) {
+        Text(stringResource(R.string.modules_need_su), style = MaterialTheme.typography.bodyMedium)
+        return
+    }
+
+    val otherModules = modules.filter { it.id != "rezygisk" && it.id != "zygisksu" }
+    val hasPendingModule = pendingReboot || otherModules.any { it.enabled && it.hasZygisk && !loadedIds.contains(it.id) }
+
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(enabled = !isBusy, onClick = onInstallZip, modifier = Modifier.weight(1f)) {
+            Icon(Icons.Rounded.Add, null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(stringResource(R.string.btn_install_zip), maxLines = 1)
+        }
+        FilledTonalButton(enabled = !isBusy, onClick = onOpenTerminal) {
+            Icon(Icons.Rounded.Terminal, null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(stringResource(R.string.btn_terminal), maxLines = 1)
+        }
+    }
+
+    if (hasPendingModule && canSoftReboot) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF3E3018))
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(stringResource(R.string.banner_modules_dirty), color = Color(0xFFFFD54F), style = MaterialTheme.typography.bodySmall)
+                TextButton(enabled = !isBusy, onClick = onSoftReboot) {
+                    Text(stringResource(R.string.btn_soft_reboot_now), color = Color(0xFFFFD54F), fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+
+    if (otherModules.isEmpty()) {
+        Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(stringResource(R.string.modules_empty_title), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                Text(stringResource(R.string.modules_empty_desc), style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    } else {
+        otherModules.forEach { m ->
+            key(m.id) {
+                val isLoaded = loadedIds.contains(m.id)
+                var menuOpen by remember { mutableStateOf(false) }
+
+                Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(m.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "${m.version.ifBlank { stringResource(R.string.unknown_version) }}${if (m.author.isNotBlank()) " · ${m.author}" else ""}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                                )
+                            }
+                            Switch(checked = m.enabled, enabled = !isBusy, onCheckedChange = { onToggle(m, it) })
+                        }
+
+                        if (m.description.isNotBlank()) {
+                            Text(m.description, style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                        }
+
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            when {
+                                !m.enabled -> BadgePill(stringResource(R.string.badge_disabled), Color(0xFF3A3D45), Color(0xFFB0B5BF))
+                                isLoaded -> BadgePill(stringResource(R.string.badge_loaded), Color(0xFF1B3A2B), Color(0xFFA5D6A7))
+                                m.hasZygisk -> BadgePill(stringResource(R.string.badge_pending_reboot), Color(0xFF3E3018), Color(0xFFFFD54F))
+                            }
+                            if (m.hasZygisk) BadgePill("Zygisk/ZN", Color(0xFF1E3A5F), Color(0xFF90CAF9))
+                            if (m.hasWebUi) BadgePill("WebUI", Color(0xFF2E294E), Color(0xFFCE93D8))
+                            if (m.hasAction) BadgePill("Action", Color(0xFF1F383A), Color(0xFF80CBC4))
+                            if (m.hasScripts) BadgePill(stringResource(R.string.badge_has_scripts), Color(0xFF2D333B), Color(0xFFC9D1D9))
+                            if (m.hasManagerApk) BadgePill(stringResource(R.string.badge_has_manager), Color(0xFF1C3642), Color(0xFF81D4FA))
+                            if (m.hasSystem) {
+                                when (vfsMode) {
+                                    "overlay" -> BadgePill(stringResource(R.string.badge_sys_ofs), Color(0xFF1E3A5F), Color(0xFF90CAF9))
+                                    "both" -> BadgePill(stringResource(R.string.badge_sys_both), Color(0xFF1B3A2B), Color(0xFFA5D6A7))
+                                    else -> BadgePill(stringResource(R.string.badge_sys_vfs), Color(0xFF1B3A2B), Color(0xFFA5D6A7))
+                                }
+                            }
+                            if (m.hasSepolicy) BadgePill("sepolicy.rule", Color(0xFF4A3520), Color(0xFFFFCC80)) {
+                                onViewSepolicy(m)
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (m.hasWebUi) OutlinedButton(enabled = !isBusy, onClick = { onOpenWebUi(m) }) { Text("WebUI", maxLines = 1) }
+                            if (m.hasAction) OutlinedButton(enabled = !isBusy, onClick = { onAction(m) }) { Text(stringResource(R.string.btn_action), maxLines = 1) }
+                            if (m.hasManagerApk) OutlinedButton(enabled = !isBusy, onClick = { onInstallManager(m) }) { Text(stringResource(R.string.btn_install_manager), maxLines = 1) }
+                            Spacer(Modifier.weight(1f))
+                            Box {
+                                IconButton(onClick = { menuOpen = true }) {
+                                    Icon(Icons.Rounded.MoreVert, contentDescription = stringResource(R.string.more))
+                                }
+                                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                                    if (m.hasScripts) {
+                                        DropdownMenuItem(
+                                            text = { Text(stringResource(R.string.menu_run_mod_scripts)) },
+                                            enabled = !isBusy,
+                                            leadingIcon = { Icon(Icons.Rounded.Terminal, null) },
+                                            onClick = { menuOpen = false; onRunSingleScripts(m) }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text(stringResource(R.string.menu_view_svc_log)) },
+                                            leadingIcon = { Icon(Icons.Rounded.Description, null) },
+                                            onClick = { menuOpen = false; onViewSvcLog(m) }
+                                        )
+                                    }
+                                    if (m.hasSepolicy) {
+                                        DropdownMenuItem(
+                                            text = { Text(stringResource(R.string.menu_view_sepolicy)) },
+                                            leadingIcon = { Icon(Icons.Rounded.Security, null) },
+                                            onClick = { menuOpen = false; onViewSepolicy(m) }
+                                        )
+                                    }
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.menu_uninstall), color = Color(0xFFEF9A9A)) },
+                                        enabled = !isBusy,
+                                        leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = Color(0xFFEF9A9A)) },
+                                        onClick = { menuOpen = false; onUninstall(m) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BadgePill(text: String, bg: Color, fg: Color, onClick: (() -> Unit)? = null) {
+    Surface(
+        color = bg,
+        shape = RoundedCornerShape(6.dp),
+        modifier = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier
+    ) {
+        Text(text = text, color = fg, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SettingsTab(
+    suOk: Boolean,
+    suPath: String,
+    coreMode: String,
+    seMode: String,
+    vfsMode: String,
+    xpHide: Boolean,
+    vfsLoaded: Boolean,
+    seModeActive: String,
+    settingsDirty: Boolean,
+    pid1BridgeActive: Boolean,
+    autoModScripts: Boolean,
+    logsText: String,
+    onSoftReboot: () -> Unit,
+    onChangeCoreMode: (String) -> Unit,
+    onChangeSeMode: (String) -> Unit,
+    onToggleXpHide: (Boolean) -> Unit,
+    onChangeVfsMode: (String) -> Unit,
+    onToggleAutoModScripts: (Boolean) -> Unit,
+    onChangeSu: () -> Unit,
+    onRefreshLogs: () -> Unit,
+    onCopyLogs: () -> Unit
+) {
+    if (settingsDirty) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF3E3018))
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(stringResource(R.string.banner_settings_dirty), color = Color(0xFFFFD54F), style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = onSoftReboot) {
+                    Text(stringResource(R.string.btn_soft_reboot_now), color = Color(0xFFFFD54F), fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+
+    Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(stringResource(R.string.settings_core_mode_title), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                if (coreMode == "ptrace" && pid1BridgeActive) {
+                    Text(stringResource(R.string.toast_ptrace_reboot), style = MaterialTheme.typography.bodySmall, color = Color(0xFFFFD54F))
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = coreMode == "agent",
+                        onClick = { onChangeCoreMode("agent") },
+                        label = { Text(stringResource(R.string.chip_agent)) }
+                    )
+                    FilterChip(
+                        selected = coreMode == "ptrace",
+                        onClick = { onChangeCoreMode("ptrace") },
+                        label = { Text(stringResource(R.string.chip_ptrace)) }
+                    )
+                }
+            }
+            HorizontalDivider()
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(stringResource(R.string.settings_se_mode_title), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                val seUnsupported = vfsLoaded && seModeActive == "off"
+                if (seUnsupported) {
+                    Text(
+                        stringResource(R.string.settings_se_unsupported),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                val blSelected = !seUnsupported && (if (vfsLoaded && !settingsDirty) seModeActive == "bl_fast" else seMode == "bl_fast")
+                val kpSelected = !seUnsupported && (if (vfsLoaded && !settingsDirty) seModeActive == "kprobe" else seMode == "kprobe")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = blSelected,
+                        onClick = { onChangeSeMode("bl_fast") },
+                        label = { Text("bl_fast") }
+                    )
+                    FilterChip(
+                        selected = kpSelected,
+                        onClick = { onChangeSeMode("kprobe") },
+                        label = { Text("kprobe") }
+                    )
+                }
+            }
+            HorizontalDivider()
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(stringResource(R.string.settings_xp_hide_title), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Text(stringResource(R.string.settings_xp_hide_desc), style = MaterialTheme.typography.bodySmall)
+                }
+                Switch(checked = xpHide, onCheckedChange = onToggleXpHide)
+            }
+            HorizontalDivider()
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(stringResource(R.string.settings_vfs_title), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = vfsMode == "vfs", onClick = { onChangeVfsMode("vfs") }, label = { Text(stringResource(R.string.chip_vfs)) })
+                    FilterChip(selected = vfsMode == "overlay", onClick = { onChangeVfsMode("overlay") }, label = { Text(stringResource(R.string.chip_ofs)) })
+                    FilterChip(selected = vfsMode == "both", onClick = { onChangeVfsMode("both") }, label = { Text(stringResource(R.string.chip_vfs_ofs)) })
+                }
+            }
+            HorizontalDivider()
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(stringResource(R.string.settings_auto_scripts_title), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Text(stringResource(R.string.settings_auto_scripts_desc), style = MaterialTheme.typography.bodySmall)
+                }
+                Switch(checked = autoModScripts, onCheckedChange = onToggleAutoModScripts)
+            }
+            HorizontalDivider()
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(stringResource(R.string.su_path_title), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Text(suPath.ifEmpty { stringResource(R.string.su_auto_apply) }, style = MaterialTheme.typography.bodySmall)
+                }
+                TextButton(onClick = onChangeSu) { Text(stringResource(R.string.su_change)) }
+            }
+        }
+    }
+
+    Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.settings_logs_title), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Row {
+                    TextButton(onClick = onCopyLogs, enabled = logsText.isNotBlank()) { Text(stringResource(R.string.copy)) }
+                    TextButton(onClick = onRefreshLogs, enabled = suOk) { Text(stringResource(R.string.btn_refresh_logs)) }
+                }
+            }
+            SelectionContainer {
+                Text(
+                    text = logsText.ifBlank { stringResource(R.string.logs_empty) },
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun InfoRow(label: String, value: String) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
+        Text(value, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+    }
+}

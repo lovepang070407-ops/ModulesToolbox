@@ -1,0 +1,1937 @@
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/module.h>
+#include <linux/version.h>
+#include <linux/moduleparam.h>
+#include <linux/kernel.h>
+#include <linux/init.h>
+#include <linux/kprobes.h>
+#include <linux/fs.h>
+#include <linux/slab.h>
+#include <linux/vmalloc.h>
+#include <linux/string.h>
+#include <linux/err.h>
+#include <linux/ptrace.h>
+#include <linux/atomic.h>
+#include <linux/percpu.h>
+#include <linux/uaccess.h>
+#include <linux/cred.h>
+#include <linux/uidgid.h>
+#include <linux/user_namespace.h>
+#include <linux/preempt.h>
+#include <linux/mutex.h>
+#include <linux/rcupdate.h>
+#include <linux/stop_machine.h>
+#include <linux/delay.h>
+
+#include "security.h"
+#include "avc_ss.h"
+#include "services.h"
+#include "policydb.h"
+#include "symtab.h"
+
+#define RS_VFS_MAX_PATH    384
+#define RS_VFS_MAX_RULES   2048
+#define RS_VFS_HASH_SIZE   1024
+#define RS_VFS_HASH_MASK   (RS_VFS_HASH_SIZE - 1)
+#define RS_VFS_MAX_FILE    (1024 * 1024)
+
+#define RS_HIDE_MAX_NAME   64
+#define RS_HIDE_MAX_TYPES  256
+#define RS_HIDE_HASH_SIZE  128
+#define RS_HIDE_HASH_MASK  (RS_HIDE_HASH_SIZE - 1)
+#define RS_HIDE_MAX_FILE   (512 * 1024)
+#define RS_MAX_WRITE_OP    24
+#define RS_SU_MAX_UIDS     512
+
+static char *src_path;
+static char *dst_path;
+static char *rules_file;
+static bool hide_se = true;
+static char *se_mode = "bl_fast";
+static char *hide_file;
+module_param(src_path, charp, 0000);
+module_param(dst_path, charp, 0000);
+module_param(rules_file, charp, 0000);
+module_param(hide_se, bool, 0000);
+module_param(se_mode, charp, 0000);
+module_param(hide_file, charp, 0000);
+
+typedef ssize_t (*rs_write_op_fn)(struct file *, char *, size_t);
+typedef int (*rs_patch_nosync_fn)(void *, u32);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+typedef int (*rs_scts_fn)(const char *, u32, u32 *, gfp_t);
+#else
+typedef int (*rs_scts_fn)(struct selinux_state *, const char *, u32, u32 *, gfp_t);
+#endif
+
+static const char rs_fake_ctx[] = "u:object_r:rs_nonexist_x9z:s0";
+static const char rs_fake_swa[] = "u:object_r:rs_nonexist_x9z:s0 u:object_r:rs_nonexist_x9z:s0 2";
+static const char rs_fake_op[] = "u:object_r:rs_nonexist_x9z:s0 u:object_r:rs_nonexist_x9z:s0 2 u:object_r:rs_nonexist_x9z:s0";
+
+static unsigned long (*p_kln)(const char *name);
+static typeof(filp_open) *p_filp_open;
+static typeof(filp_close) *p_filp_close;
+static typeof(kernel_read) *p_kernel_read;
+static struct selinux_state *p_selinux_state;
+
+static rs_write_op_fn *p_write_op;
+static rs_write_op_fn orig_swc;
+static rs_write_op_fn orig_swa;
+static rs_scts_fn orig_scts;
+static rs_patch_nosync_fn p_patch_nosync;
+static void *g_blr_addr;
+static u32 g_orig_blr_insn;
+static void *g_spa_blr_addr;
+static u32 g_orig_spa_blr_insn;
+static void *g_xattr_blr_addr;
+static u32 g_orig_xattr_blr_insn;
+static int g_ino_swc = -1;
+static int g_ino_swa = -1;
+
+static atomic_long_t rs_inflight = ATOMIC_LONG_INIT(0);
+DEFINE_PER_CPU(unsigned long, pcpu_hit_se);
+
+struct rs_vfs_rule {
+char src[RS_VFS_MAX_PATH];
+char dst[RS_VFS_MAX_PATH];
+u16 src_len;
+u16 dst_len;
+u8 exec_only;
+u32 hash;
+struct rs_vfs_rule *next;
+};
+
+struct rs_hide_type {
+char name[RS_HIDE_MAX_NAME];
+u16 len;
+u32 hash;
+struct rs_hide_type *next;
+};
+
+struct rs_su_cfg {
+char target[RS_VFS_MAX_PATH];
+u16 target_len;
+u16 uid_count;
+u32 uids[RS_SU_MAX_UIDS];
+};
+
+struct rs_swa_data {
+char *buf;
+u32 clear_mask;
+};
+
+struct rs_fa_data {
+int want_ret;
+};
+
+struct rs_bl_patch_arg {
+void *addr1;
+u32 insn1;
+u32 orig1;
+void *addr2;
+u32 insn2;
+u32 orig2;
+void *addr3;
+u32 insn3;
+u32 orig3;
+int err;
+};
+
+static struct rs_su_cfg __rcu *g_su_cfg;
+static DEFINE_MUTEX(g_su_cfg_mutex);
+static bool g_module_ready;
+
+static struct rs_vfs_rule *g_pool;
+static struct rs_vfs_rule *g_buckets[RS_VFS_HASH_SIZE];
+static int g_rule_count;
+static int g_open_rule_count;
+static int g_skipped_count;
+
+static struct rs_hide_type *g_hide_pool;
+static struct rs_hide_type *g_hide_buckets[RS_HIDE_HASH_SIZE];
+static int g_hide_count;
+
+static atomic_t hit_open = ATOMIC_INIT(0);
+static atomic_t hit_lookup = ATOMIC_INIT(0);
+static atomic_t hit_exec = ATOMIC_INIT(0);
+static atomic_t hit_su = ATOMIC_INIT(0);
+static atomic_t hit_se = ATOMIC_INIT(0);
+static atomic_t hit_swa = ATOMIC_INIT(0);
+
+static u16 g_cls_process;
+static u16 g_cls_process2;
+static u16 g_cls_file;
+static u16 g_cls_dir;
+static u16 g_cls_capability;
+static u16 g_cls_unix_stream;
+
+static u32 g_bit_execmem;
+static u32 g_bit_nosuid_trans;
+static u32 g_bit_execmod;
+static u32 g_bit_file_exec;
+static u32 g_bit_exec_no_trans;
+static u32 g_bit_file_write;
+static u32 g_bit_dir_write;
+static u32 g_bit_sys_chroot;
+static bool g_swa_ids_ready;
+
+static bool open_registered;
+static bool lookup_registered;
+static bool exec_registered;
+static bool getname_registered;
+static bool fa_registered;
+static bool fa2_registered;
+static bool se_registered;
+static bool swa_registered;
+static bool bl_hook_active;
+static bool spa_hook_active;
+static bool xattr_hook_active;
+
+static inline u32 rs_fnv1a_bounded(const char *s, size_t max_len, size_t *len_out)
+{
+u32 h = 0x811c9dc5U;
+size_t i = 0;
+
+while (i < max_len && s[i] != '\0') {
+h ^= (u8)s[i];
+h *= 0x01000193U;
+i++;
+}
+*len_out = i;
+return h;
+}
+
+static int rs_resolve_kln(void)
+{
+struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
+int ret;
+
+if (p_kln)
+return 0;
+
+ret = register_kprobe(&kp);
+if (ret < 0)
+return ret;
+p_kln = (unsigned long (*)(const char *))kp.addr;
+unregister_kprobe(&kp);
+return p_kln ? 0 : -ENOENT;
+}
+
+static int rs_resolve_fs_syms(void)
+{
+int ret;
+
+if (p_filp_open && p_filp_close && p_kernel_read)
+return 0;
+
+ret = rs_resolve_kln();
+if (ret < 0)
+return ret;
+
+p_filp_open = (void *)p_kln("filp_open");
+p_filp_close = (void *)p_kln("filp_close");
+p_kernel_read = (void *)p_kln("kernel_read");
+if (!p_filp_open || !p_filp_close || !p_kernel_read)
+return -ENOENT;
+return 0;
+}
+
+static void *rs_symtab_search(struct symtab *s, const char *name)
+{
+u32 i;
+struct hashtab_node *cur;
+
+if (!s || !s->table.htable || !name)
+return NULL;
+for (i = 0; i < s->table.size; i++) {
+for (cur = s->table.htable[i]; cur; cur = cur->next) {
+if (cur->key && strcmp((const char *)cur->key, name) == 0)
+return cur->datum;
+}
+}
+return NULL;
+}
+
+static u32 rs_lookup_perm_bit(struct class_datum *cd, const char *perm)
+{
+struct perm_datum *pd;
+
+if (!cd || !perm)
+return 0;
+pd = rs_symtab_search(&cd->permissions, perm);
+if (!pd && cd->comdatum)
+pd = rs_symtab_search(&cd->comdatum->permissions, perm);
+if (!pd || pd->value == 0 || pd->value > 32)
+return 0;
+return 1U << (pd->value - 1);
+}
+
+static void rs_init_swa_selinux_ids(void)
+{
+struct selinux_policy *pol;
+struct policydb *db;
+struct class_datum *cd;
+
+if (rs_resolve_kln() < 0)
+return;
+
+p_selinux_state = (void *)p_kln("selinux_state");
+if (!p_selinux_state)
+return;
+
+mutex_lock(&p_selinux_state->policy_mutex);
+pol = rcu_dereference_protected(p_selinux_state->policy,
+lockdep_is_held(&p_selinux_state->policy_mutex));
+if (!pol) {
+mutex_unlock(&p_selinux_state->policy_mutex);
+return;
+}
+db = &pol->policydb;
+
+cd = rs_symtab_search(&db->p_classes, "process");
+if (cd) {
+g_cls_process = (u16)cd->value;
+g_bit_execmem = rs_lookup_perm_bit(cd, "execmem");
+}
+cd = rs_symtab_search(&db->p_classes, "process2");
+if (cd) {
+g_cls_process2 = (u16)cd->value;
+g_bit_nosuid_trans = rs_lookup_perm_bit(cd, "nosuid_transition");
+}
+cd = rs_symtab_search(&db->p_classes, "file");
+if (cd) {
+g_cls_file = (u16)cd->value;
+g_bit_execmod = rs_lookup_perm_bit(cd, "execmod");
+g_bit_file_exec = rs_lookup_perm_bit(cd, "execute");
+g_bit_exec_no_trans = rs_lookup_perm_bit(cd, "execute_no_trans");
+g_bit_file_write = rs_lookup_perm_bit(cd, "write");
+}
+cd = rs_symtab_search(&db->p_classes, "dir");
+if (cd) {
+g_cls_dir = (u16)cd->value;
+g_bit_dir_write = rs_lookup_perm_bit(cd, "write");
+}
+cd = rs_symtab_search(&db->p_classes, "capability");
+if (cd) {
+g_cls_capability = (u16)cd->value;
+g_bit_sys_chroot = rs_lookup_perm_bit(cd, "sys_chroot");
+}
+cd = rs_symtab_search(&db->p_classes, "unix_stream_socket");
+if (cd)
+g_cls_unix_stream = (u16)cd->value;
+
+mutex_unlock(&p_selinux_state->policy_mutex);
+g_swa_ids_ready = true;
+}
+
+static bool rs_is_su_path(const char *name)
+{
+static const char *const paths[] = {
+"/system/bin/su",
+"/system/xbin/su",
+"/sbin/su",
+"/vendor/bin/su",
+"/product/bin/su",
+NULL,
+};
+int i;
+
+for (i = 0; paths[i]; i++) {
+if (strcmp(name, paths[i]) == 0)
+return true;
+}
+return false;
+}
+
+static inline bool rs_uid_in_su_cfg(const struct rs_su_cfg *cfg)
+{
+u32 uid;
+u16 i;
+
+if (!cfg || cfg->uid_count == 0 || cfg->target_len == 0)
+return false;
+if (!in_task() || !current->mm)
+return false;
+uid = from_kuid(&init_user_ns, current_uid());
+if (uid == 0)
+return false;
+for (i = 0; i < cfg->uid_count; i++) {
+if (cfg->uids[i] == uid)
+return true;
+}
+return false;
+}
+
+static bool rs_try_su_redirect(struct filename *fn)
+{
+const struct rs_su_cfg *cfg;
+const char *name;
+
+cfg = rcu_dereference_raw(g_su_cfg);
+if (!rs_uid_in_su_cfg(cfg))
+return false;
+if (IS_ERR_OR_NULL(fn) || !fn->uptr || fn->name != fn->iname)
+return false;
+name = fn->name;
+if (name[0] != '/')
+return false;
+while (name[1] == '/')
+name++;
+if (name[1] != 's' && name[1] != 'v' && name[1] != 'p')
+return false;
+if (!rs_is_su_path(name))
+return false;
+
+memcpy((char *)fn->iname, cfg->target, cfg->target_len + 1);
+atomic_inc(&hit_su);
+return true;
+}
+
+static void rs_try_redirect(struct filename *fn, atomic_t *counter, bool is_exec)
+{
+const char *name;
+size_t nlen = 0;
+u32 h;
+struct rs_vfs_rule *r;
+
+if (IS_ERR_OR_NULL(fn) || !g_pool || g_rule_count <= 0)
+return;
+if (!fn->uptr || fn->name != fn->iname)
+return;
+name = fn->name;
+if (name[0] != '/')
+return;
+while (name[1] == '/')
+name++;
+
+h = rs_fnv1a_bounded(name, RS_VFS_MAX_PATH, &nlen);
+if (nlen == 0 || nlen >= RS_VFS_MAX_PATH)
+return;
+
+for (r = g_buckets[h & RS_VFS_HASH_MASK]; r; r = r->next) {
+if (r->hash == h && r->src_len == nlen &&
+    memcmp(name, r->src, nlen) == 0) {
+if (!is_exec && r->exec_only)
+return;
+memcpy((char *)fn->iname, r->dst, r->dst_len + 1);
+atomic_inc(counter);
+return;
+}
+}
+}
+
+static int kp_open_pre(struct kprobe *p, struct pt_regs *regs)
+{
+struct filename *fn = (struct filename *)regs->regs[1];
+
+if (rs_try_su_redirect(fn))
+return 0;
+rs_try_redirect(fn, &hit_open, false);
+return 0;
+}
+
+static int kp_lookup_pre(struct kprobe *p, struct pt_regs *regs)
+{
+struct filename *fn = (struct filename *)regs->regs[1];
+
+if (rs_try_su_redirect(fn))
+return 0;
+rs_try_redirect(fn, &hit_lookup, false);
+return 0;
+}
+
+static int kp_exec_pre(struct kprobe *p, struct pt_regs *regs)
+{
+struct filename *fn = (struct filename *)regs->regs[1];
+
+if (rs_try_su_redirect(fn))
+return 0;
+rs_try_redirect(fn, &hit_exec, true);
+return 0;
+}
+
+static int rp_getname_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+const struct rs_su_cfg *cfg = rcu_dereference_raw(g_su_cfg);
+
+return rs_uid_in_su_cfg(cfg) ? 0 : 1;
+}
+
+static int rp_getname_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+struct filename *fn = (struct filename *)regs_return_value(regs);
+
+rs_try_su_redirect(fn);
+return 0;
+}
+
+static inline long rs_strncpy_user_safe(char *dst, const char __user *src, long count)
+{
+	long n;
+
+	pagefault_disable();
+	n = strncpy_from_user(dst, src, count);
+	pagefault_enable();
+	return n;
+}
+
+static int rp_fa_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+struct rs_fa_data *d = (struct rs_fa_data *)ri->data;
+const struct rs_su_cfg *cfg = rcu_dereference_raw(g_su_cfg);
+const struct pt_regs *uregs;
+const char __user *upath;
+char buf[32], *q;
+int mode;
+
+if (!rs_uid_in_su_cfg(cfg))
+return 1;
+uregs = (const struct pt_regs *)regs->regs[0];
+if (!uregs)
+return 1;
+upath = (const char __user *)uregs->regs[1];
+if (!upath || rs_strncpy_user_safe(buf, upath, sizeof(buf) - 1) <= 0)
+return 1;
+buf[sizeof(buf) - 1] = '\0';
+q = buf;
+if (q[0] != '/')
+return 1;
+while (q[1] == '/')
+q++;
+if (!rs_is_su_path(q))
+return 1;
+
+mode = (int)uregs->regs[2];
+d->want_ret = (mode & 2) ? -EACCES : 0;
+return 0;
+}
+
+static int rp_fa_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+struct rs_fa_data *d = (struct rs_fa_data *)ri->data;
+
+if (regs_return_value(regs) == -ENOENT) {
+regs->regs[0] = (u64)(long)d->want_ret;
+atomic_inc(&hit_su);
+}
+return 0;
+}
+
+static inline bool rs_extract_type_slice(const char *s, size_t max_len,
+ const char **out_start, size_t *out_len)
+{
+const char *c1, *c2, *c3, *tstart;
+size_t eff_len, tlen;
+
+eff_len = strnlen(s, max_len);
+if (eff_len < 5)
+return false;
+c1 = memchr(s, ':', eff_len);
+if (!c1)
+return false;
+c2 = memchr(c1 + 1, ':', eff_len - (size_t)(c1 + 1 - s));
+if (!c2)
+return false;
+
+tstart = c2 + 1;
+c3 = memchr(tstart, ':', eff_len - (size_t)(tstart - s));
+tlen = c3 ? (size_t)(c3 - tstart) : (eff_len - (size_t)(tstart - s));
+if (tlen == 0 || tlen >= RS_HIDE_MAX_NAME)
+return false;
+
+*out_start = tstart;
+*out_len = tlen;
+return true;
+}
+
+static inline bool rs_is_hidden_type_slice(const char *tstart, size_t tlen)
+{
+u32 h;
+struct rs_hide_type *ht;
+size_t len = tlen;
+
+if (!g_hide_pool || g_hide_count <= 0 || tlen == 0 || tlen >= RS_HIDE_MAX_NAME)
+return false;
+
+h = rs_fnv1a_bounded(tstart, len, &len);
+for (ht = g_hide_buckets[h & RS_HIDE_HASH_MASK]; ht; ht = ht->next) {
+if (ht->hash == h && ht->len == tlen &&
+    memcmp(tstart, ht->name, tlen) == 0)
+return true;
+}
+return false;
+}
+
+static inline bool rs_match_hidden_context_direct(const char *scon, size_t slen)
+{
+const char *tstart = NULL;
+size_t tlen = 0, bound;
+
+if (!scon || slen == 0 || !g_hide_pool || g_hide_count <= 0)
+return false;
+
+bound = slen < 255 ? slen : 255;
+if (!rs_extract_type_slice(scon, bound, &tstart, &tlen))
+return false;
+
+return rs_is_hidden_type_slice(tstart, tlen);
+}
+
+static bool rs_match_hidden_context(const char *scon, u32 slen)
+{
+char buf[256];
+size_t copy_len, tlen = 0;
+const char *tstart = NULL;
+
+if (!g_hide_pool || g_hide_count <= 0)
+return false;
+
+copy_len = slen < sizeof(buf) - 1 ? slen : sizeof(buf) - 1;
+if (copy_from_kernel_nofault(buf, scon, copy_len) != 0)
+return false;
+buf[copy_len] = '\0';
+
+if (!rs_extract_type_slice(buf, copy_len, &tstart, &tlen))
+return false;
+
+return rs_is_hidden_type_slice(tstart, tlen);
+}
+
+static bool se_hook_is_core;
+
+static int kp_se_pre(struct kprobe *p, struct pt_regs *regs)
+{
+const char *scon;
+u32 slen;
+u32 uid;
+int scon_idx, len_idx;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+scon_idx = 0;
+len_idx = 1;
+if (se_hook_is_core) {
+u32 def_sid = (u32)regs->regs[3];
+int force = (int)regs->regs[5];
+if (def_sid != 0 || force != 0)
+return 0;
+}
+#else
+scon_idx = 1;
+len_idx = 2;
+if (se_hook_is_core) {
+u32 def_sid = (u32)regs->regs[4];
+int force = (int)regs->regs[6];
+if (def_sid != 0 || force != 0)
+return 0;
+}
+#endif
+
+if (!in_task() || !current->mm || g_hide_count <= 0)
+return 0;
+
+uid = from_kuid(&init_user_ns, current_uid());
+if ((uid % 100000U) < 10000U)
+return 0;
+
+scon = (const char *)regs->regs[scon_idx];
+slen = (u32)regs->regs[len_idx];
+if (!scon || slen == 0)
+return 0;
+
+if (rs_match_hidden_context(scon, slen)) {
+regs->regs[len_idx] = 0;
+atomic_inc(&hit_se);
+}
+return 0;
+}
+
+static inline bool rs_tok_eq(const char *tok, size_t len, const char *lit)
+{
+size_t lit_len = strlen(lit);
+
+return len == lit_len && memcmp(tok, lit, lit_len) == 0;
+}
+
+static u32 rs_compute_swa_clear_mask(const char *st, size_t slen,
+     const char *tt, size_t tlen,
+     u16 tclass)
+{
+if (!g_swa_ids_ready || tclass == 0)
+return 0;
+
+if (rs_tok_eq(st, slen, "system_server")) {
+if (rs_tok_eq(tt, tlen, "system_server") && tclass == g_cls_process)
+return g_bit_execmem;
+if (rs_tok_eq(tt, tlen, "adb_data_file"))
+return ~0U;
+return 0;
+}
+
+if (rs_tok_eq(st, slen, "zygote")) {
+if (rs_tok_eq(tt, tlen, "adb_data_file") ||
+    rs_tok_eq(tt, tlen, "unlabeled"))
+return ~0U;
+if (rs_tok_eq(tt, tlen, "zygote")) {
+if (tclass == g_cls_process)
+return g_bit_execmem;
+if (tclass == g_cls_capability)
+return g_bit_sys_chroot;
+return 0;
+}
+if (rs_tok_eq(tt, tlen, "system_lib_file") && tclass == g_cls_file)
+return g_bit_execmod;
+if (rs_tok_eq(tt, tlen, "dex2oat") && tclass == g_cls_unix_stream)
+return ~0U;
+return 0;
+}
+
+if (rs_tok_eq(st, slen, "artd")) {
+if (rs_tok_eq(tt, tlen, "artd") && tclass == g_cls_process)
+return g_bit_execmem;
+if (rs_tok_eq(tt, tlen, "dex2oat") && tclass == g_cls_process2)
+return g_bit_nosuid_trans;
+if (rs_tok_eq(tt, tlen, "adb_data_file"))
+return ~0U;
+return 0;
+}
+
+if (rs_tok_eq(st, slen, "installd")) {
+if (rs_tok_eq(tt, tlen, "installd") && tclass == g_cls_process)
+return g_bit_execmem;
+if (rs_tok_eq(tt, tlen, "dex2oat") && tclass == g_cls_process2)
+return g_bit_nosuid_trans;
+if (rs_tok_eq(tt, tlen, "adb_data_file"))
+return ~0U;
+return 0;
+}
+
+if (rs_tok_eq(st, slen, "keystore")) {
+if (rs_tok_eq(tt, tlen, "adb_data_file"))
+return ~0U;
+return 0;
+}
+
+if (rs_tok_eq(st, slen, "init")) {
+if (rs_tok_eq(tt, tlen, "system_lib_file") && tclass == g_cls_file)
+return g_bit_file_exec;
+return 0;
+}
+
+if (rs_tok_eq(st, slen, "dex2oat")) {
+if ((rs_tok_eq(tt, tlen, "dex2oat_exec") ||
+     rs_tok_eq(tt, tlen, "system_linker_exec")) &&
+    tclass == g_cls_file)
+return g_bit_exec_no_trans;
+if (rs_tok_eq(tt, tlen, "unlabeled") && tclass == g_cls_file)
+return ~0U;
+if (rs_tok_eq(tt, tlen, "tmpfs") && tclass == g_cls_file)
+return g_bit_file_exec | g_bit_exec_no_trans | g_bit_file_write | g_bit_execmod;
+return 0;
+}
+
+if (rs_tok_eq(st, slen, "shell")) {
+if (rs_tok_eq(tt, tlen, "shell") && tclass == g_cls_dir)
+return g_bit_dir_write;
+return 0;
+}
+
+return 0;
+}
+
+static bool rs_parse_swa_buf(const char *src, size_t size,
+     u32 *mask_out, bool *hidden_out, bool use_nofault)
+{
+char req[256];
+size_t copy_len;
+char *p, *scon, *tcon, *cls_str;
+const char *st = NULL, *tt = NULL;
+size_t slen = 0, tlen = 0;
+u16 tclass = 0;
+
+if (mask_out)
+*mask_out = 0;
+if (hidden_out)
+*hidden_out = false;
+if (!src || size == 0)
+return false;
+
+copy_len = size < sizeof(req) - 1 ? size : sizeof(req) - 1;
+if (use_nofault) {
+if (copy_from_kernel_nofault(req, src, copy_len) != 0)
+return false;
+} else {
+memcpy(req, src, copy_len);
+}
+req[copy_len] = '\0';
+
+p = skip_spaces(req);
+scon = p;
+while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')
+p++;
+if (!*p)
+return false;
+*p++ = '\0';
+
+p = skip_spaces(p);
+tcon = p;
+while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')
+p++;
+if (!*p)
+return false;
+*p++ = '\0';
+
+p = skip_spaces(p);
+cls_str = p;
+while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')
+p++;
+*p = '\0';
+
+if (!*scon || !*tcon || !*cls_str)
+return false;
+if (kstrtou16(cls_str, 10, &tclass) != 0)
+return false;
+
+if (!rs_extract_type_slice(scon, strlen(scon), &st, &slen))
+return false;
+if (!rs_extract_type_slice(tcon, strlen(tcon), &tt, &tlen))
+return false;
+
+if (hidden_out &&
+    (rs_is_hidden_type_slice(st, slen) || rs_is_hidden_type_slice(tt, tlen))) {
+*hidden_out = true;
+return true;
+}
+
+if (mask_out) {
+*mask_out = rs_compute_swa_clear_mask(st, slen, tt, tlen, tclass);
+return *mask_out != 0;
+}
+return false;
+}
+
+static int rp_swa_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+struct rs_swa_data *d = (struct rs_swa_data *)ri->data;
+u32 uid, mask = 0;
+char *kbuf;
+size_t size;
+
+d->buf = NULL;
+d->clear_mask = 0;
+
+if (!hide_se || !g_swa_ids_ready || !in_task() || !current->mm)
+return 1;
+
+uid = from_kuid(&init_user_ns, current_uid());
+if ((uid % 100000U) < 10000U)
+return 1;
+
+kbuf = (char *)regs->regs[1];
+size = (size_t)regs->regs[2];
+if (!rs_parse_swa_buf(kbuf, size, &mask, NULL, true))
+return 1;
+
+d->buf = kbuf;
+d->clear_mask = mask;
+return 0;
+}
+
+static int rp_swa_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+struct rs_swa_data *d = (struct rs_swa_data *)ri->data;
+long rv = regs_return_value(regs);
+char tmp[128];
+u32 allowed, decided, auditallow, auditdeny, seqno, flags;
+u32 masked;
+int n, new_len;
+
+if (!d->buf || d->clear_mask == 0 || rv <= 0 || rv >= sizeof(tmp))
+return 0;
+
+memcpy(tmp, d->buf, rv);
+tmp[rv] = '\0';
+
+n = sscanf(tmp, "%x %x %x %x %u %x",
+   &allowed, &decided, &auditallow, &auditdeny, &seqno, &flags);
+if (n != 6)
+return 0;
+
+masked = allowed & ~d->clear_mask;
+if (masked != allowed) {
+new_len = scnprintf(d->buf, 128, "%x %x %x %x %u %x",
+    masked, decided, auditallow, auditdeny, seqno, flags);
+if (new_len > 0) {
+regs->regs[0] = (u64)new_len;
+atomic_inc(&hit_swa);
+}
+}
+return 0;
+}
+
+static __maybe_unused noinline ssize_t rs_hook_swc(struct file *file, char *buf, size_t size)
+{
+u32 uid;
+
+if (!in_task() || !current->mm || !hide_se || g_hide_count <= 0)
+return orig_swc(file, buf, size);
+
+uid = from_kuid(&init_user_ns, current_uid());
+if ((uid % 100000U) < 10000U)
+return orig_swc(file, buf, size);
+
+if (rs_match_hidden_context_direct(buf, size)) {
+char fake[sizeof(rs_fake_ctx)];
+
+this_cpu_inc(pcpu_hit_se);
+memcpy(fake, rs_fake_ctx, sizeof(fake));
+return orig_swc(file, fake, sizeof(fake) - 1);
+}
+return orig_swc(file, buf, size);
+}
+
+static __maybe_unused noinline ssize_t rs_hook_swa(struct file *file, char *buf, size_t size)
+{
+u32 uid, clear_mask = 0;
+bool has_hidden = false;
+ssize_t rv;
+
+if (!in_task() || !current->mm || !hide_se)
+return orig_swa(file, buf, size);
+
+uid = from_kuid(&init_user_ns, current_uid());
+if ((uid % 100000U) < 10000U)
+return orig_swa(file, buf, size);
+
+rs_parse_swa_buf(buf, size, &clear_mask, &has_hidden, false);
+if (has_hidden) {
+char fake[sizeof(rs_fake_swa)];
+
+this_cpu_inc(pcpu_hit_se);
+memcpy(fake, rs_fake_swa, sizeof(fake));
+return orig_swa(file, fake, sizeof(fake) - 1);
+}
+
+rv = orig_swa(file, buf, size);
+if (rv > 0 && clear_mask != 0 && rv < 128) {
+char tmp[128];
+u32 allowed, decided, auditallow, auditdeny, seqno, flags;
+u32 masked;
+
+memcpy(tmp, buf, rv);
+tmp[rv] = '\0';
+if (sscanf(tmp, "%x %x %x %x %u %x",
+   &allowed, &decided, &auditallow, &auditdeny, &seqno, &flags) == 6) {
+masked = allowed & ~clear_mask;
+if (masked != allowed) {
+int new_len = scnprintf(buf, 128, "%x %x %x %x %u %x",
+masked, decided, auditallow, auditdeny, seqno, flags);
+if (new_len > 0) {
+rv = new_len;
+atomic_inc(&hit_swa);
+}
+}
+}
+}
+return rv;
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+static __maybe_unused noinline int rs_hook_scts(const char *scontext, u32 scontext_len,
+u32 *out_sid, gfp_t gfp)
+#else
+static __maybe_unused noinline int rs_hook_scts(struct selinux_state *state, const char *scontext,
+u32 scontext_len, u32 *out_sid, gfp_t gfp)
+#endif
+{
+int ret;
+
+atomic_long_inc(&rs_inflight);
+if (in_task() && current->mm && hide_se && g_hide_count > 0 &&
+    scontext && scontext_len > 0) {
+u32 uid = from_kuid(&init_user_ns, current_uid());
+if ((uid % 100000U) >= 10000U &&
+    rs_match_hidden_context_direct(scontext, scontext_len)) {
+char fake[sizeof(rs_fake_ctx)];
+
+this_cpu_inc(pcpu_hit_se);
+memcpy(fake, rs_fake_ctx, sizeof(fake));
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+ret = orig_scts(fake, sizeof(fake) - 1, out_sid, gfp);
+#else
+ret = orig_scts(state, fake, sizeof(fake) - 1, out_sid, gfp);
+#endif
+atomic_long_dec(&rs_inflight);
+return ret;
+}
+}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+ret = orig_scts(scontext, scontext_len, out_sid, gfp);
+#else
+ret = orig_scts(state, scontext, scontext_len, out_sid, gfp);
+#endif
+atomic_long_dec(&rs_inflight);
+return ret;
+}
+
+static __maybe_unused noinline int rs_cfi_patch_probe(void *addr, u32 insn)
+{
+return -EINVAL;
+}
+
+static __maybe_unused rs_write_op_fn rs_cfi_op_tbl[2] = {
+rs_hook_swc,
+rs_hook_swa,
+};
+static __maybe_unused rs_patch_nosync_fn rs_cfi_patch_tbl[1] = {
+rs_cfi_patch_probe,
+};
+static __maybe_unused rs_scts_fn rs_cfi_scts_tbl[1] = {
+rs_hook_scts,
+};
+
+static __maybe_unused noinline ssize_t rs_stw_dispatch(struct file *file, char *data, size_t size)
+{
+unsigned long ino;
+rs_write_op_fn fn;
+ssize_t rv;
+
+atomic_long_inc(&rs_inflight);
+ino = file_inode(file)->i_ino;
+if (ino == (unsigned long)g_ino_swc) {
+rv = rs_hook_swc(file, data, size);
+} else if (ino == (unsigned long)g_ino_swa) {
+rv = rs_hook_swa(file, data, size);
+} else if (ino < RS_MAX_WRITE_OP && p_write_op) {
+fn = READ_ONCE(p_write_op[ino]);
+if (!fn) {
+rv = -EINVAL;
+} else if (in_task() && current->mm && hide_se && g_hide_count > 0 &&
+   data && size > 0 &&
+   (from_kuid(&init_user_ns, current_uid()) % 100000U) >= 10000U) {
+size_t eff = strnlen(data, size < 4096UL ? size : 4096UL);
+size_t pos = 0;
+bool bad = false;
+
+while (pos < eff) {
+size_t start, tlen;
+
+while (pos < eff && (data[pos] == ' ' || data[pos] == '\t' ||
+                     data[pos] == '\n' || data[pos] == '\r'))
+pos++;
+if (pos >= eff)
+break;
+start = pos;
+while (pos < eff && data[pos] != ' ' && data[pos] != '\t' &&
+       data[pos] != '\n' && data[pos] != '\r')
+pos++;
+tlen = pos - start;
+if (tlen > 0 && rs_match_hidden_context_direct(data + start, tlen)) {
+bad = true;
+break;
+}
+}
+if (bad) {
+char fake[sizeof(rs_fake_op)];
+
+this_cpu_inc(pcpu_hit_se);
+memcpy(fake, rs_fake_op, sizeof(fake));
+rv = fn(file, fake, sizeof(fake) - 1);
+} else {
+rv = fn(file, data, size);
+}
+} else {
+rv = fn(file, data, size);
+}
+} else {
+rv = -EINVAL;
+}
+atomic_long_dec(&rs_inflight);
+return rv;
+}
+
+static long rs_total_inflight(void)
+{
+return atomic_long_read(&rs_inflight);
+}
+
+static int rs_apply_bl_stop(void *data)
+{
+struct rs_bl_patch_arg *arg = data;
+int err = 0;
+
+if (arg->addr1) {
+err = p_patch_nosync(arg->addr1, arg->insn1);
+if (err)
+goto out_err;
+}
+if (arg->addr2) {
+err = p_patch_nosync(arg->addr2, arg->insn2);
+if (err)
+goto rollback1;
+}
+if (arg->addr3) {
+err = p_patch_nosync(arg->addr3, arg->insn3);
+if (err)
+goto rollback2;
+}
+arg->err = 0;
+return 0;
+
+rollback2:
+if (arg->addr2)
+(void)p_patch_nosync(arg->addr2, arg->orig2);
+rollback1:
+if (arg->addr1)
+(void)p_patch_nosync(arg->addr1, arg->orig1);
+out_err:
+arg->err = err;
+return err;
+}
+
+static __maybe_unused bool rs_encode_bl(void *pc, void *target, u32 *out_insn)
+{
+s64 diff = (s64)(unsigned long)target - (s64)(unsigned long)pc;
+
+if (diff < -0x08000000LL || diff > 0x07fffffcLL || (diff & 3) != 0)
+return false;
+*out_insn = 0x94000000U | (u32)((diff >> 2) & 0x03ffffff);
+return true;
+}
+
+static bool rs_try_install_bl_hook(void)
+{
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
+return false;
+#else
+void *stw_addr, *spa_addr, *xattr_addr;
+u32 insns[384];
+int i, found = 0, blr_idx = -1, spa_found = 0, spa_bl_idx = -1;
+int xattr_found = 0, xattr_bl_idx = -1;
+u32 bl_insn1 = 0, bl_insn2 = 0, bl_insn3 = 0;
+struct rs_bl_patch_arg arg;
+
+if (rs_resolve_kln() < 0)
+return false;
+
+stw_addr = (void *)p_kln("selinux_transaction_write");
+spa_addr = (void *)p_kln("selinux_setprocattr");
+xattr_addr = (void *)p_kln("selinux_inode_setxattr");
+p_write_op = (rs_write_op_fn *)p_kln("write_op");
+orig_swc = (rs_write_op_fn)p_kln("sel_write_context");
+orig_swa = (rs_write_op_fn)p_kln("sel_write_access");
+orig_scts = (rs_scts_fn)p_kln("security_context_to_sid");
+p_patch_nosync = (rs_patch_nosync_fn)p_kln("aarch64_insn_patch_text_nosync");
+if (!stw_addr || !spa_addr || !xattr_addr || !p_write_op || !orig_swc ||
+    !orig_swa || !orig_scts || !p_patch_nosync)
+return false;
+
+g_ino_swc = -1;
+g_ino_swa = -1;
+for (i = 0; i < RS_MAX_WRITE_OP; i++) {
+rs_write_op_fn slot = NULL;
+
+if (copy_from_kernel_nofault(&slot, &p_write_op[i], sizeof(slot)) != 0)
+break;
+if (slot == orig_swc)
+g_ino_swc = i;
+else if (slot == orig_swa)
+g_ino_swa = i;
+if (g_ino_swc >= 0 && g_ino_swa >= 0)
+break;
+}
+if (g_ino_swc < 0 || g_ino_swa < 0)
+return false;
+
+#ifdef CONFIG_CFI_CLANG
+{
+u32 swc_cfi = 0, swa_cfi = 0, mod_op_cfi = 0, mod_swa_cfi = 0;
+u32 patch_cfi = 0, mod_patch_cfi = 0, scts_cfi = 0, mod_scts_cfi = 0;
+
+if (copy_from_kernel_nofault(&swc_cfi, (const char *)orig_swc - 4, 4) != 0 ||
+    copy_from_kernel_nofault(&swa_cfi, (const char *)orig_swa - 4, 4) != 0 ||
+    copy_from_kernel_nofault(&patch_cfi, (const char *)p_patch_nosync - 4, 4) != 0 ||
+    copy_from_kernel_nofault(&scts_cfi, (const char *)orig_scts - 4, 4) != 0)
+return false;
+mod_op_cfi = *(const u32 *)((const char *)READ_ONCE(rs_cfi_op_tbl[0]) - 4);
+mod_swa_cfi = *(const u32 *)((const char *)READ_ONCE(rs_cfi_op_tbl[1]) - 4);
+mod_patch_cfi = *(const u32 *)((const char *)READ_ONCE(rs_cfi_patch_tbl[0]) - 4);
+mod_scts_cfi = *(const u32 *)((const char *)READ_ONCE(rs_cfi_scts_tbl[0]) - 4);
+if (swc_cfi != mod_op_cfi || swa_cfi != mod_swa_cfi ||
+    patch_cfi != mod_patch_cfi || scts_cfi != mod_scts_cfi) {
+pr_info("rs_vfs: bl fallback (cfi mismatch swc=%x/%x scts=%x/%x patch=%x/%x)\n",
+swc_cfi, mod_op_cfi, scts_cfi, mod_scts_cfi, patch_cfi, mod_patch_cfi);
+return false;
+}
+}
+#endif
+
+memset(insns, 0, sizeof(insns));
+for (i = 0; i < 128; i++) {
+if (copy_from_kernel_nofault(&insns[i], (const u32 *)stw_addr + i, 4) != 0)
+break;
+if (i > 0 && insns[i] == 0xd503233fU)
+break;
+}
+for (i = 1; i + 1 < 128; i++) {
+if ((insns[i] & 0xffe0001fU) == 0xd4200000U &&
+    (insns[i + 1] & 0xfffffc1fU) == 0xd63f0000U) {
+int j;
+bool has_ldur = false;
+
+for (j = i - 1; j >= 0 && j >= i - 6; j--) {
+if ((insns[j] & 0xfffffc00U) == 0xb85fc000U) {
+has_ldur = true;
+break;
+}
+}
+if (has_ldur) {
+blr_idx = i + 1;
+found++;
+}
+}
+}
+if (found != 1 || blr_idx < 0)
+return false;
+
+memset(insns, 0, sizeof(insns));
+for (i = 0; i < ARRAY_SIZE(insns); i++) {
+if (copy_from_kernel_nofault(&insns[i], (const u32 *)spa_addr + i, 4) != 0)
+break;
+if (i > 0 && insns[i] == 0xd503233fU)
+break;
+if ((insns[i] & 0xfc000000U) == 0x94000000U) {
+s32 imm26 = ((s32)(insns[i] << 6)) >> 6;
+void *pc = (u32 *)spa_addr + i;
+void *tgt = (void *)((unsigned long)pc + ((s64)imm26 << 2));
+
+if (tgt == (void *)orig_scts) {
+spa_bl_idx = i;
+spa_found++;
+}
+}
+}
+if (spa_found != 1 || spa_bl_idx < 0)
+return false;
+
+g_spa_blr_addr = (u32 *)spa_addr + spa_bl_idx;
+g_orig_spa_blr_insn = insns[spa_bl_idx];
+
+memset(insns, 0, sizeof(insns));
+for (i = 0; i < ARRAY_SIZE(insns); i++) {
+if (copy_from_kernel_nofault(&insns[i], (const u32 *)xattr_addr + i, 4) != 0)
+break;
+if (i > 0 && insns[i] == 0xd503233fU)
+break;
+if ((insns[i] & 0xfc000000U) == 0x94000000U) {
+s32 imm26 = ((s32)(insns[i] << 6)) >> 6;
+void *pc = (u32 *)xattr_addr + i;
+void *tgt = (void *)((unsigned long)pc + ((s64)imm26 << 2));
+
+if (tgt == (void *)orig_scts) {
+xattr_bl_idx = i;
+xattr_found++;
+}
+}
+}
+if (xattr_found != 1 || xattr_bl_idx < 0)
+return false;
+
+g_blr_addr = (u32 *)stw_addr + blr_idx;
+if (copy_from_kernel_nofault(&g_orig_blr_insn, g_blr_addr, 4) != 0)
+return false;
+g_xattr_blr_addr = (u32 *)xattr_addr + xattr_bl_idx;
+g_orig_xattr_blr_insn = insns[xattr_bl_idx];
+
+if (!rs_encode_bl(g_blr_addr, (void *)rs_stw_dispatch, &bl_insn1) ||
+    !rs_encode_bl(g_spa_blr_addr, (void *)rs_hook_scts, &bl_insn2) ||
+    !rs_encode_bl(g_xattr_blr_addr, (void *)rs_hook_scts, &bl_insn3))
+return false;
+
+arg.addr1 = g_blr_addr;
+arg.insn1 = bl_insn1;
+arg.orig1 = g_orig_blr_insn;
+arg.addr2 = g_spa_blr_addr;
+arg.insn2 = bl_insn2;
+arg.orig2 = g_orig_spa_blr_insn;
+arg.addr3 = g_xattr_blr_addr;
+arg.insn3 = bl_insn3;
+arg.orig3 = g_orig_xattr_blr_insn;
+arg.err = -EINVAL;
+
+if (stop_machine(rs_apply_bl_stop, &arg, NULL) != 0 || arg.err != 0)
+return false;
+
+bl_hook_active = true;
+spa_hook_active = true;
+xattr_hook_active = true;
+return true;
+#endif
+}
+
+static struct kprobe kp_open;
+static struct kprobe kp_lookup;
+static struct kprobe kp_exec;
+static struct kretprobe rp_getname;
+static struct kretprobe rp_fa;
+static struct kretprobe rp_fa2;
+static struct kprobe kp_se = {
+.symbol_name = "security_context_to_sid_core",
+.pre_handler = kp_se_pre,
+};
+static struct kretprobe rp_swa = {
+.kp.symbol_name = "sel_write_access",
+.entry_handler = rp_swa_entry,
+.handler = rp_swa_ret,
+.data_size = sizeof(struct rs_swa_data),
+.maxactive = 32,
+};
+
+static bool rs_su_is_active_locked(void)
+{
+const struct rs_su_cfg *cfg = rcu_dereference_protected(
+g_su_cfg, lockdep_is_held(&g_su_cfg_mutex));
+
+return cfg && cfg->uid_count > 0 && cfg->target_len > 0;
+}
+
+static int rs_sync_su_probes_locked(void)
+{
+bool su_on = rs_su_is_active_locked();
+bool need_open = (g_open_rule_count > 0);
+bool need_exec = (g_rule_count > 0) || su_on;
+int ret;
+
+if (su_on && !getname_registered) {
+memset(&rp_getname, 0, sizeof(rp_getname));
+rp_getname.kp.symbol_name = "getname_flags";
+rp_getname.entry_handler = rp_getname_entry;
+rp_getname.handler = rp_getname_ret;
+rp_getname.maxactive = 64;
+ret = register_kretprobe(&rp_getname);
+if (ret < 0)
+return ret;
+getname_registered = true;
+} else if (!su_on && getname_registered) {
+unregister_kretprobe(&rp_getname);
+getname_registered = false;
+}
+
+if (su_on && !fa_registered) {
+memset(&rp_fa, 0, sizeof(rp_fa));
+rp_fa.kp.symbol_name = "__arm64_sys_faccessat";
+rp_fa.entry_handler = rp_fa_entry;
+rp_fa.handler = rp_fa_ret;
+rp_fa.data_size = sizeof(struct rs_fa_data);
+rp_fa.maxactive = 64;
+ret = register_kretprobe(&rp_fa);
+if (ret < 0)
+return ret;
+fa_registered = true;
+} else if (!su_on && fa_registered) {
+unregister_kretprobe(&rp_fa);
+fa_registered = false;
+}
+
+if (su_on && !fa2_registered) {
+memset(&rp_fa2, 0, sizeof(rp_fa2));
+rp_fa2.kp.symbol_name = "__arm64_sys_faccessat2";
+rp_fa2.entry_handler = rp_fa_entry;
+rp_fa2.handler = rp_fa_ret;
+rp_fa2.data_size = sizeof(struct rs_fa_data);
+rp_fa2.maxactive = 64;
+if (register_kretprobe(&rp_fa2) == 0)
+fa2_registered = true;
+} else if (!su_on && fa2_registered) {
+unregister_kretprobe(&rp_fa2);
+fa2_registered = false;
+}
+
+if (need_open && !open_registered) {
+memset(&kp_open, 0, sizeof(kp_open));
+kp_open.symbol_name = "do_filp_open";
+kp_open.pre_handler = kp_open_pre;
+ret = register_kprobe(&kp_open);
+if (ret < 0)
+return ret;
+open_registered = true;
+} else if (!need_open && open_registered) {
+unregister_kprobe(&kp_open);
+open_registered = false;
+}
+
+if (need_open && !lookup_registered) {
+memset(&kp_lookup, 0, sizeof(kp_lookup));
+kp_lookup.symbol_name = "filename_lookup";
+kp_lookup.pre_handler = kp_lookup_pre;
+ret = register_kprobe(&kp_lookup);
+if (ret < 0)
+return ret;
+lookup_registered = true;
+} else if (!need_open && lookup_registered) {
+unregister_kprobe(&kp_lookup);
+lookup_registered = false;
+}
+
+if (need_exec && !exec_registered) {
+memset(&kp_exec, 0, sizeof(kp_exec));
+kp_exec.symbol_name = "do_execveat_common";
+kp_exec.pre_handler = kp_exec_pre;
+ret = register_kprobe(&kp_exec);
+if (ret == 0)
+exec_registered = true;
+else
+pr_warn("rs_vfs: register_kprobe(do_execveat_common) failed: %d\n", ret);
+} else if (!need_exec && exec_registered) {
+unregister_kprobe(&kp_exec);
+exec_registered = false;
+}
+return 0;
+}
+
+static int rs_su_target_set(const char *val, const struct kernel_param *kp)
+{
+char *buf, *q;
+size_t len;
+struct rs_su_cfg *old, *next;
+int ret = 0;
+
+if (!val)
+return -EINVAL;
+buf = kstrndup(val, RS_VFS_MAX_PATH - 1, GFP_KERNEL);
+if (!buf)
+return -ENOMEM;
+q = strim(buf);
+len = strlen(q);
+if (len > 0 && q[0] != '/') {
+kfree(buf);
+return -EINVAL;
+}
+
+mutex_lock(&g_su_cfg_mutex);
+old = rcu_dereference_protected(g_su_cfg, lockdep_is_held(&g_su_cfg_mutex));
+next = kzalloc(sizeof(*next), GFP_KERNEL);
+if (!next) {
+mutex_unlock(&g_su_cfg_mutex);
+kfree(buf);
+return -ENOMEM;
+}
+if (old) {
+next->uid_count = old->uid_count;
+memcpy(next->uids, old->uids, old->uid_count * sizeof(u32));
+}
+if (len > 0) {
+memcpy(next->target, q, len + 1);
+next->target_len = (u16)len;
+}
+rcu_assign_pointer(g_su_cfg, next);
+synchronize_rcu();
+kfree(old);
+if (g_module_ready)
+ret = rs_sync_su_probes_locked();
+mutex_unlock(&g_su_cfg_mutex);
+kfree(buf);
+return ret;
+}
+
+static int rs_su_target_get(char *buffer, const struct kernel_param *kp)
+{
+const struct rs_su_cfg *cfg;
+int len;
+
+mutex_lock(&g_su_cfg_mutex);
+cfg = rcu_dereference_protected(g_su_cfg, lockdep_is_held(&g_su_cfg_mutex));
+len = scnprintf(buffer, PAGE_SIZE, "%s\n", (cfg && cfg->target_len) ? cfg->target : "");
+mutex_unlock(&g_su_cfg_mutex);
+return len;
+}
+
+static int rs_su_uids_set(const char *val, const struct kernel_param *kp)
+{
+char *buf, *p, *tok;
+struct rs_su_cfg *old, *next;
+int ret = 0;
+
+if (!val)
+return -EINVAL;
+buf = kstrndup(val, 4095, GFP_KERNEL);
+if (!buf)
+return -ENOMEM;
+
+next = kzalloc(sizeof(*next), GFP_KERNEL);
+if (!next) {
+kfree(buf);
+return -ENOMEM;
+}
+
+p = strim(buf);
+while ((tok = strsep(&p, ", \t\n\r")) != NULL) {
+u32 uid = 0;
+u16 i;
+bool dup = false;
+
+if (!tok[0])
+continue;
+if (kstrtou32(tok, 10, &uid) != 0 || uid == 0 || uid > 0x7fffffffU)
+continue;
+for (i = 0; i < next->uid_count; i++) {
+if (next->uids[i] == uid) {
+dup = true;
+break;
+}
+}
+if (!dup && next->uid_count < RS_SU_MAX_UIDS)
+next->uids[next->uid_count++] = uid;
+}
+kfree(buf);
+
+mutex_lock(&g_su_cfg_mutex);
+old = rcu_dereference_protected(g_su_cfg, lockdep_is_held(&g_su_cfg_mutex));
+if (old && old->target_len > 0) {
+memcpy(next->target, old->target, old->target_len + 1);
+next->target_len = old->target_len;
+}
+rcu_assign_pointer(g_su_cfg, next);
+synchronize_rcu();
+kfree(old);
+if (g_module_ready)
+ret = rs_sync_su_probes_locked();
+mutex_unlock(&g_su_cfg_mutex);
+return ret;
+}
+
+static int rs_su_uids_get(char *buffer, const struct kernel_param *kp)
+{
+const struct rs_su_cfg *cfg;
+int off = 0;
+u16 i;
+
+mutex_lock(&g_su_cfg_mutex);
+cfg = rcu_dereference_protected(g_su_cfg, lockdep_is_held(&g_su_cfg_mutex));
+if (cfg) {
+for (i = 0; i < cfg->uid_count && off < PAGE_SIZE - 16; i++)
+off += scnprintf(buffer + off, PAGE_SIZE - off, "%s%u", i ? "," : "", cfg->uids[i]);
+}
+off += scnprintf(buffer + off, PAGE_SIZE - off, "\n");
+mutex_unlock(&g_su_cfg_mutex);
+return off;
+}
+
+static const struct kernel_param_ops rs_su_target_ops = {
+.set = rs_su_target_set,
+.get = rs_su_target_get,
+};
+static const struct kernel_param_ops rs_su_uids_ops = {
+.set = rs_su_uids_set,
+.get = rs_su_uids_get,
+};
+module_param_cb(su_target, &rs_su_target_ops, NULL, 0600);
+module_param_cb(su_uids, &rs_su_uids_ops, NULL, 0600);
+
+static int rs_add_rule(const char *s, const char *d, bool exec_only)
+{
+size_t sl = 0, dl = 0;
+u32 h, b;
+struct rs_vfs_rule *r;
+
+if (!s || !d || s[0] != '/' || d[0] != '/') {
+g_skipped_count++;
+return 0;
+}
+while (s[1] == '/')
+s++;
+h = rs_fnv1a_bounded(s, RS_VFS_MAX_PATH, &sl);
+dl = strnlen(d, RS_VFS_MAX_PATH);
+if (sl == 0 || sl >= RS_VFS_MAX_PATH || dl == 0 || dl >= RS_VFS_MAX_PATH) {
+g_skipped_count++;
+return 0;
+}
+
+b = h & RS_VFS_HASH_MASK;
+for (r = g_buckets[b]; r; r = r->next) {
+if (r->hash == h && r->src_len == sl && memcmp(r->src, s, sl) == 0) {
+if (r->exec_only && !exec_only)
+g_open_rule_count++;
+else if (!r->exec_only && exec_only && g_open_rule_count > 0)
+g_open_rule_count--;
+r->exec_only = exec_only ? 1 : 0;
+memcpy(r->dst, d, dl + 1);
+r->dst_len = (u16)dl;
+return 0;
+}
+}
+
+if (g_rule_count >= RS_VFS_MAX_RULES) {
+g_skipped_count++;
+return -ENOSPC;
+}
+
+r = &g_pool[g_rule_count++];
+memcpy(r->src, s, sl + 1);
+memcpy(r->dst, d, dl + 1);
+r->src_len = (u16)sl;
+r->dst_len = (u16)dl;
+r->exec_only = exec_only ? 1 : 0;
+r->hash = h;
+r->next = g_buckets[b];
+g_buckets[b] = r;
+if (!exec_only)
+g_open_rule_count++;
+return 1;
+}
+
+static int rs_add_hide_type(const char *name)
+{
+size_t len = 0;
+u32 h, b;
+struct rs_hide_type *ht;
+
+if (!g_hide_pool || !name || !name[0])
+return 0;
+h = rs_fnv1a_bounded(name, RS_HIDE_MAX_NAME, &len);
+if (len == 0 || len >= RS_HIDE_MAX_NAME)
+return 0;
+
+b = h & RS_HIDE_HASH_MASK;
+for (ht = g_hide_buckets[b]; ht; ht = ht->next) {
+if (ht->hash == h && ht->len == len && memcmp(ht->name, name, len) == 0)
+return 0;
+}
+if (g_hide_count >= RS_HIDE_MAX_TYPES)
+return -ENOSPC;
+
+ht = &g_hide_pool[g_hide_count++];
+memcpy(ht->name, name, len + 1);
+ht->len = (u16)len;
+ht->hash = h;
+ht->next = g_hide_buckets[b];
+g_hide_buckets[b] = ht;
+return 1;
+}
+
+static int rs_load_rules_file(const char *path)
+{
+struct file *f;
+char *buf, *p, *line;
+loff_t pos = 0;
+ssize_t n;
+
+if (rs_resolve_fs_syms() < 0)
+return -ENOENT;
+
+f = p_filp_open(path, O_RDONLY, 0);
+if (IS_ERR(f))
+return PTR_ERR(f);
+buf = vzalloc(RS_VFS_MAX_FILE + 1);
+if (!buf) {
+p_filp_close(f, NULL);
+return -ENOMEM;
+}
+n = p_kernel_read(f, buf, RS_VFS_MAX_FILE, &pos);
+p_filp_close(f, NULL);
+if (n <= 0) {
+vfree(buf);
+return 0;
+}
+buf[n] = '\0';
+
+p = buf;
+while ((line = strsep(&p, "\n")) != NULL) {
+char *q = strim(line);
+char *tab, *tab2;
+bool exec_only = false;
+
+if (!q[0] || q[0] == '#')
+continue;
+tab = strchr(q, '\t');
+if (!tab) {
+g_skipped_count++;
+continue;
+}
+*tab++ = '\0';
+tab2 = strchr(tab, '\t');
+if (tab2) {
+*tab2++ = '\0';
+exec_only = (strcmp(strim(tab2), "exec") == 0);
+}
+if (rs_add_rule(strim(q), strim(tab), exec_only) < 0)
+break;
+}
+vfree(buf);
+return 0;
+}
+
+static void rs_load_hide_file(const char *path)
+{
+struct file *f;
+char *buf, *p, *line;
+loff_t pos = 0;
+ssize_t n;
+
+if (!path || !path[0] || rs_resolve_fs_syms() < 0)
+return;
+
+f = p_filp_open(path, O_RDONLY, 0);
+if (IS_ERR(f))
+return;
+buf = vzalloc(RS_HIDE_MAX_FILE + 1);
+if (!buf) {
+p_filp_close(f, NULL);
+return;
+}
+n = p_kernel_read(f, buf, RS_HIDE_MAX_FILE, &pos);
+p_filp_close(f, NULL);
+if (n <= 0) {
+vfree(buf);
+return;
+}
+buf[n] = '\0';
+
+p = buf;
+while ((line = strsep(&p, "\n")) != NULL) {
+char *q = strim(line);
+char *tname, *end;
+
+if (!q[0] || q[0] == '#')
+continue;
+if (strncmp(q, "type", 4) != 0 || (q[4] != ' ' && q[4] != '\t'))
+continue;
+tname = skip_spaces(q + 4);
+if (!tname[0])
+continue;
+end = tname;
+while (end[0] && end[0] != ' ' && end[0] != '\t')
+end++;
+if (end[0])
+*end = '\0';
+if (rs_add_hide_type(tname) < 0)
+break;
+}
+vfree(buf);
+}
+
+static void rs_vfs_cleanup_all(void)
+{
+struct rs_su_cfg *old_su;
+
+mutex_lock(&g_su_cfg_mutex);
+g_module_ready = false;
+old_su = rcu_dereference_protected(g_su_cfg, lockdep_is_held(&g_su_cfg_mutex));
+rcu_assign_pointer(g_su_cfg, NULL);
+mutex_unlock(&g_su_cfg_mutex);
+if (old_su) {
+synchronize_rcu();
+kfree(old_su);
+}
+
+if (bl_hook_active || spa_hook_active || xattr_hook_active) {
+struct rs_bl_patch_arg arg = {
+.addr1 = bl_hook_active ? g_blr_addr : NULL,
+.insn1 = g_orig_blr_insn,
+.orig1 = g_orig_blr_insn,
+.addr2 = spa_hook_active ? g_spa_blr_addr : NULL,
+.insn2 = g_orig_spa_blr_insn,
+.orig2 = g_orig_spa_blr_insn,
+.addr3 = xattr_hook_active ? g_xattr_blr_addr : NULL,
+.insn3 = g_orig_xattr_blr_insn,
+.orig3 = g_orig_xattr_blr_insn,
+.err = 0,
+};
+int retry = 0;
+
+stop_machine(rs_apply_bl_stop, &arg, NULL);
+bl_hook_active = false;
+spa_hook_active = false;
+xattr_hook_active = false;
+synchronize_rcu();
+msleep(20);
+while (rs_total_inflight() > 0 && retry++ < 200)
+msleep(10);
+if (rs_total_inflight() > 0)
+pr_warn("rs_vfs: unloading with inflight=%ld\n", rs_total_inflight());
+}
+if (swa_registered) {
+unregister_kretprobe(&rp_swa);
+swa_registered = false;
+}
+if (se_registered) {
+unregister_kprobe(&kp_se);
+se_registered = false;
+}
+if (fa2_registered) {
+unregister_kretprobe(&rp_fa2);
+fa2_registered = false;
+}
+if (fa_registered) {
+unregister_kretprobe(&rp_fa);
+fa_registered = false;
+}
+if (getname_registered) {
+unregister_kretprobe(&rp_getname);
+getname_registered = false;
+}
+if (exec_registered) {
+unregister_kprobe(&kp_exec);
+exec_registered = false;
+}
+if (lookup_registered) {
+unregister_kprobe(&kp_lookup);
+lookup_registered = false;
+}
+if (open_registered) {
+unregister_kprobe(&kp_open);
+open_registered = false;
+}
+if (g_pool) {
+vfree(g_pool);
+g_pool = NULL;
+}
+if (g_hide_pool) {
+vfree(g_hide_pool);
+g_hide_pool = NULL;
+}
+}
+
+static int __init rs_vfs_init(void)
+{
+int ret, se_ret, swa_ret;
+u16 su_cnt = 0;
+
+BUILD_BUG_ON(offsetof(struct filename, name) != 0);
+BUILD_BUG_ON(offsetof(struct filename, uptr) != 8);
+BUILD_BUG_ON(offsetof(struct filename, iname) != 32);
+
+memset(g_buckets, 0, sizeof(g_buckets));
+memset(g_hide_buckets, 0, sizeof(g_hide_buckets));
+g_rule_count = 0;
+g_open_rule_count = 0;
+g_skipped_count = 0;
+g_hide_count = 0;
+open_registered = false;
+lookup_registered = false;
+exec_registered = false;
+getname_registered = false;
+fa_registered = false;
+fa2_registered = false;
+se_registered = false;
+swa_registered = false;
+bl_hook_active = false;
+spa_hook_active = false;
+xattr_hook_active = false;
+g_swa_ids_ready = false;
+
+if ((rules_file && rules_file[0]) || (src_path && src_path[0] && dst_path && dst_path[0])) {
+g_pool = vzalloc(sizeof(*g_pool) * RS_VFS_MAX_RULES);
+if (!g_pool)
+return -ENOMEM;
+if (rules_file && rules_file[0]) {
+ret = rs_load_rules_file(rules_file);
+if (ret < 0)
+pr_warn("rs_vfs: load rules_file failed: %d\n", ret);
+} else {
+rs_add_rule(src_path, dst_path, false);
+}
+if (g_rule_count <= 0) {
+vfree(g_pool);
+g_pool = NULL;
+}
+}
+
+if (hide_se) {
+g_hide_pool = vzalloc(sizeof(*g_hide_pool) * RS_HIDE_MAX_TYPES);
+if (!g_hide_pool) {
+rs_vfs_cleanup_all();
+return -ENOMEM;
+}
+rs_add_hide_type("zygisk_file");
+rs_add_hide_type("rs_core");
+rs_add_hide_type("xposed_file");
+rs_add_hide_type("xposed_data");
+if (hide_file && hide_file[0])
+rs_load_hide_file(hide_file);
+rs_init_swa_selinux_ids();
+}
+
+mutex_lock(&g_su_cfg_mutex);
+if (g_rule_count <= 0 && g_hide_count <= 0 && !rs_su_is_active_locked()) {
+mutex_unlock(&g_su_cfg_mutex);
+rs_vfs_cleanup_all();
+return -EINVAL;
+}
+ret = rs_sync_su_probes_locked();
+g_module_ready = true;
+{
+const struct rs_su_cfg *sc = rcu_dereference_protected(
+g_su_cfg, lockdep_is_held(&g_su_cfg_mutex));
+if (sc && sc->target_len > 0)
+su_cnt = sc->uid_count;
+}
+mutex_unlock(&g_su_cfg_mutex);
+if (ret < 0)
+goto err_cleanup;
+
+if (g_hide_count > 0) {
+bool force_kprobe = (se_mode && strcmp(se_mode, "kprobe") == 0);
+
+if (se_mode && se_mode[0] && strcmp(se_mode, "bl_fast") != 0 && !force_kprobe)
+pr_warn("rs_vfs: unknown se_mode='%s', defaulting to bl_fast\n", se_mode);
+if (force_kprobe || !rs_try_install_bl_hook()) {
+se_hook_is_core = true;
+kp_se.symbol_name = "security_context_to_sid_core";
+se_ret = register_kprobe(&kp_se);
+if (se_ret < 0) {
+se_hook_is_core = false;
+kp_se.symbol_name = "security_context_to_sid";
+se_ret = register_kprobe(&kp_se);
+}
+if (se_ret == 0)
+se_registered = true;
+else
+pr_warn("rs_vfs: SELinux context hide kprobe failed: %d\n", se_ret);
+
+if (g_swa_ids_ready) {
+swa_ret = register_kretprobe(&rp_swa);
+if (swa_ret == 0)
+swa_registered = true;
+else
+pr_warn("rs_vfs: register_kretprobe(sel_write_access) failed: %d\n", swa_ret);
+}
+}
+}
+
+if (!open_registered && !exec_registered && !getname_registered &&
+    !fa_registered && !bl_hook_active && !se_registered && !swa_registered) {
+ret = -ENOENT;
+goto err_cleanup;
+}
+
+pr_info("rs_vfs: active! hash_rules=%d open_rules=%d skipped=%d exec_hook=%d se_hide=%d mode=%s xattr=%d su_uids=%u\n",
+g_rule_count, g_open_rule_count, g_skipped_count, exec_registered ? 1 : 0,
+g_hide_count,
+bl_hook_active ? "bl_fast" : (se_registered ? (se_hook_is_core ? "kp_core" : "kp_sid") : "off"),
+xattr_hook_active ? 1 : 0, su_cnt);
+return 0;
+
+err_cleanup:
+rs_vfs_cleanup_all();
+return ret;
+}
+
+static void __exit rs_vfs_exit(void)
+{
+unsigned long se_total = (unsigned long)atomic_read(&hit_se);
+int cpu;
+
+rs_vfs_cleanup_all();
+for_each_possible_cpu(cpu)
+se_total += READ_ONCE(per_cpu(pcpu_hit_se, cpu));
+pr_info("rs_vfs: unloaded, hits open=%d lookup=%d exec=%d su=%d se=%lu swa=%d\n",
+atomic_read(&hit_open), atomic_read(&hit_lookup),
+atomic_read(&hit_exec), atomic_read(&hit_su), se_total, atomic_read(&hit_swa));
+}
+
+module_init(rs_vfs_init);
+module_exit(rs_vfs_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("rz-port");
+MODULE_DESCRIPTION("GKI 5.10-6.18 O(1) hash VFS redirect, SELinux stealth & SU whitelist");

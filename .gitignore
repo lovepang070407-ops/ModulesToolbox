@@ -1,0 +1,23 @@
+# Gradle & Android build outputs
+.gradle/
+build/
+**/build/
+local.properties
+*.iml
+.idea/
+.DS_Store
+
+# Signing keys & local secrets
+*.jks
+*.keystore
+
+# Kernel build matrix & intermediates (does NOT ignore app/src/main/assets/)
+kernel/.build_matrix/
+kernel/*/*.o
+kernel/*/*.cmd
+kernel/*/*.mod
+kernel/*/*.mod.c
+kernel/*/*.ko
+kernel/*/Module.symvers
+kernel/*/modules.order
+kernel/*/.*.cmd

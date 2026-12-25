@@ -1,0 +1,641 @@
+package rs.android.work
+
+import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.net.Uri
+import android.os.Build
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
+import org.apache.commons.compress.archivers.tar.TarConstants
+import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
+import org.apache.commons.compress.archivers.zip.ZipFile
+import org.apache.commons.compress.archivers.zip.ZipMethod
+import org.tukaani.xz.XZInputStream
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+
+data class RzStatus(
+    val uid: String = "",
+    val ctx: String = "",
+    val kernel: String = "",
+    val selinux: String = "",
+    val seq: String = "-",
+    val enforcing: String = "-",
+    val policyload: String = "-",
+    val zfTypeOk: Boolean = false,
+    val monitorPid: String = "",
+    val tracerPid: String = "",
+    val pid1Bridge: Int = 0,
+    val daemon64Pid: String = "",
+    val runMode: String = "Stopped",
+    val cfgMode: String = "agent",
+    val zygote64Pid: String = "",
+    val z64Injected: Boolean = false,
+    val coreVer: String = "",
+    val coreDomain: String = "",
+    val mountActive: String = "none",
+    val seModeActive: String = "off",
+    val loadedModules: List<String> = emptyList()
+) {
+    val monitorRunning: Boolean get() = monitorPid.isNotEmpty()
+    val injected: Boolean get() = z64Injected
+    val vfsLoaded: Boolean get() = mountActive != "none"
+}
+
+data class ModuleItem(
+    val id: String,
+    val name: String,
+    val version: String,
+    val author: String,
+    val description: String,
+    val enabled: Boolean,
+    val hasZygisk: Boolean,
+    val hasWebUi: Boolean,
+    val hasAction: Boolean,
+    val hasSystem: Boolean,
+    val hasSepolicy: Boolean,
+    val hasScripts: Boolean,
+    val hasManagerApk: Boolean,
+    val hasServiceSh: Boolean
+)
+
+data class SuMgrStatus(
+    val daemonPid: String = "",
+    val kernelReady: Boolean = false,
+    val allowUids: Set<Int> = emptySet(),
+    val kernelUids: Set<Int> = emptySet()
+)
+
+data class SuAppItem(
+    val packageName: String,
+    val label: String,
+    val uid: Int,
+    val isSystem: Boolean,
+    val allowed: Boolean
+)
+
+data class InstallResult(
+    val result: CmdResult,
+    val modId: String = "",
+    val modName: String = ""
+)
+
+object RzManager {
+    private const val REMOTE_PAYLOAD = "/data/local/tmp/rs_payload"
+    private const val REMOTE_CTL = "$REMOTE_PAYLOAD/scripts/rz_ctl.sh"
+    private const val PREF_NAME = "rs_prefs"
+    private const val KEY_AUTO_SCRIPTS = "auto_mod_scripts"
+    private const val KEY_CORE_MODE = "nya_core_mode"
+    private const val KEY_VFS_MODE = "rs_vfs_mode" // "vfs" | "overlay" | "both"
+    private const val KEY_SE_MODE = "rs_se_mode"   // "bl_fast" | "kprobe"
+    private const val KEY_XP_HIDE = "rs_xp_hide"
+    private val MOD_ID_REGEX = Regex("^[A-Za-z0-9._-]+$")
+    private val ALLOWED_REBOOT_TARGETS = setOf("", "bootloader", "fastboot", "recovery", "edl")
+
+    private val MODE_0755 = "755".toInt(8)
+    private val MODE_0644 = "644".toInt(8)
+    private val MODE_0777 = "777".toInt(8)
+
+    private fun isValidModId(id: String, forbidCore: Boolean = true): Boolean {
+        if (id.isEmpty() || id == "." || id == "..") return false
+        if (forbidCore && (id == "rezygisk" || id == "zygisksu")) return false
+        return MOD_ID_REGEX.matches(id)
+    }
+
+    private fun normalizeEntryPath(raw: String): String {
+        var s = raw.replace('\\', '/').trimStart('/')
+        while (s.startsWith("./")) s = s.removePrefix("./")
+        return s
+    }
+
+    private fun hasTraversalSegment(path: String): Boolean =
+        path.split('/').any { it == ".." || it == "." }
+
+    fun getAutoModScripts(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getBoolean(KEY_AUTO_SCRIPTS, true)
+
+    fun setAutoModScripts(context: Context, value: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_AUTO_SCRIPTS, value).apply()
+    }
+
+    fun getCoreMode(context: Context): String =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getString(KEY_CORE_MODE, "agent") ?: "agent"
+
+    fun setCoreMode(context: Context, mode: String) {
+        val clean = if (mode == "ptrace") "ptrace" else "agent"
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putString(KEY_CORE_MODE, clean).apply()
+    }
+
+    fun getVfsMode(context: Context): String {
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getString(KEY_VFS_MODE, "vfs")
+        return when (raw) {
+            "overlay", "both", "vfs" -> raw
+            else -> "vfs"
+        }
+    }
+
+    fun setVfsMode(context: Context, mode: String) {
+        val clean = when (mode) {
+            "overlay", "both" -> mode
+            else -> "vfs"
+        }
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putString(KEY_VFS_MODE, clean).apply()
+    }
+
+    fun getSeMode(context: Context): String {
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getString(KEY_SE_MODE, "bl_fast")
+        return if (raw == "kprobe") "kprobe" else "bl_fast"
+    }
+
+    fun setSeMode(context: Context, mode: String) {
+        val clean = if (mode == "kprobe") "kprobe" else "bl_fast"
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putString(KEY_SE_MODE, clean).apply()
+    }
+
+    fun getXpHide(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getBoolean(KEY_XP_HIDE, true)
+
+    fun setXpHide(context: Context, value: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_XP_HIDE, value).apply()
+    }
+
+    fun pushCtlOnly(context: Context): CmdResult {
+        return try {
+            context.assets.open("scripts/rz_ctl.sh").use {
+                RootShell.pushStream(it, REMOTE_CTL, "0755")
+            }
+        } catch (e: Exception) {
+            CmdResult(-1, "", "读取控制脚本失败: ${e.message}")
+        }
+    }
+
+    fun pushMatchedKos(context: Context, onProgress: (String) -> Unit): CmdResult {
+        val unameRes = RootShell.exec("uname -r", 5000L)
+        if (unameRes.code != 0) return unameRes
+        val unameR = unameRes.stdout.trim()
+        val kmi = KoPatcher.selectKmi(unameR, Build.VERSION.SDK_INT)
+            ?: return CmdResult(-1, "", "暂不支持内核 $unameR (仅支持 GKI 5.10~6.18)")
+
+        onProgress("已匹配内核 $kmi，对齐 vermagic ...")
+        for (koName in listOf("rz_sepolicy.ko", "rs_vfs.ko")) {
+            val patched = try {
+                KoPatcher.loadAndPatchKo(context, kmi, koName, unameR)
+            } catch (e: Exception) {
+                return CmdResult(-1, "", e.message ?: "修补 $koName 失败")
+            }
+            val push = RootShell.pushStream(ByteArrayInputStream(patched), "$REMOTE_PAYLOAD/ko/$koName", "0644")
+            if (push.code != 0) return push
+        }
+        return CmdResult(0, kmi, "")
+    }
+
+    fun pushFullPayload(context: Context, onProgress: (String) -> Unit): CmdResult {
+        val koRes = pushMatchedKos(context, onProgress)
+        if (koRes.code != 0) return koRes
+
+        val files = listOf(
+            "scripts/rz_ctl.sh" to "0755",
+            "bin/busybox" to "0755",
+            "bin/resetprop" to "0755",
+            "bin/rs_su" to "0755",
+            "bin/rs_sud" to "0755",
+            "nyazygisk/module.prop" to "0644",
+            "nyazygisk/bin/zygiskd64" to "0755",
+            "nyazygisk/bin/zygisk-ptrace64" to "0755",
+            "nyazygisk/lib64/libzygisk.so" to "0644",
+            "nyazygisk/lib64/libsys_bridge.so" to "0644"
+        )
+        for ((assetPath, mode) in files) {
+            onProgress("正在释放 $assetPath ...")
+            val res = try {
+                context.assets.open(assetPath).use {
+                    RootShell.pushStream(it, "$REMOTE_PAYLOAD/$assetPath", mode)
+                }
+            } catch (_: Exception) {
+                if (assetPath == "bin/busybox" || assetPath == "bin/resetprop" || assetPath == "bin/rs_su" || assetPath == "bin/rs_sud") continue
+                return CmdResult(-1, "", "APK 缺少内置资源: $assetPath")
+            }
+            if (res.code != 0) return res
+        }
+        return CmdResult(0, "OK", "")
+    }
+
+    fun fetchStatus(context: Context): Pair<RzStatus?, String> {
+        val p = pushCtlOnly(context)
+        if (p.code != 0) return null to "推送控制脚本失败: ${p.stderr}"
+        val res = RootShell.exec("sh ${RootShell.shQuote(REMOTE_CTL)} status")
+        if (res.code != 0) return null to (res.stderr.ifBlank { res.stdout })
+
+        val map = mutableMapOf<String, String>()
+        for (line in res.stdout.lines()) {
+            val idx = line.indexOf('=')
+            if (idx > 0) map[line.substring(0, idx)] = line.substring(idx + 1).trim()
+        }
+
+        val seParts = (map["SE_STATUS"] ?: "").split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val loadedList = (map["LOADED_MODS"] ?: "").split(',').map { it.trim() }.filter { it.isNotEmpty() }
+
+        return RzStatus(
+            uid = map["UID"] ?: "",
+            ctx = map["CTX"] ?: "",
+            kernel = map["KERNEL"] ?: "",
+            selinux = map["SELINUX"] ?: "",
+            seq = seParts.getOrNull(1) ?: "-",
+            enforcing = seParts.getOrNull(2) ?: "-",
+            policyload = seParts.getOrNull(3) ?: "-",
+            zfTypeOk = map["ZF_TYPE_OK"] == "1",
+            monitorPid = map["MON_PID"] ?: "",
+            tracerPid = map["TRACER_PID"] ?: "",
+            pid1Bridge = map["PID1_BRIDGE"]?.toIntOrNull() ?: 0,
+            daemon64Pid = map["D64_PID"] ?: "",
+            runMode = map["RUN_MODE"] ?: "Stopped",
+            cfgMode = map["CFG_MODE"] ?: "agent",
+            zygote64Pid = map["Z64_PID"] ?: "",
+            z64Injected = map["Z64_INJ"] == "1",
+            coreVer = map["CORE_VER"] ?: "",
+            coreDomain = map["CORE_DOMAIN"] ?: "",
+            mountActive = map["MOUNT_ACTIVE"] ?: "none",
+            seModeActive = map["SE_MODE_ACTIVE"] ?: "off",
+            loadedModules = loadedList
+        ) to ""
+    }
+
+    fun startCore(context: Context, onProgress: (String) -> Unit): CmdResult {
+        val push = pushFullPayload(context, onProgress)
+        if (push.code != 0) return push
+        val mode = getCoreMode(context)
+        val vfs = getVfsMode(context)
+        val seMode = getSeMode(context)
+        val xpHide = if (getXpHide(context)) "1" else "0"
+        onProgress("正在应用策略补丁并启动 NyaZygisk ($mode) ...")
+        return RootShell.exec(
+            "sh ${RootShell.shQuote(REMOTE_CTL)} start $mode $vfs $seMode $xpHide",
+            45000L
+        )
+    }
+
+    fun softReboot(context: Context): CmdResult {
+        val push = pushFullPayload(context) {}
+        if (push.code != 0) return push
+        val autoScripts = if (getAutoModScripts(context)) "1" else "0"
+        val mode = getCoreMode(context)
+        val vfs = getVfsMode(context)
+        val seMode = getSeMode(context)
+        val xpHide = if (getXpHide(context)) "1" else "0"
+        return RootShell.exec(
+            "sh ${RootShell.shQuote(REMOTE_CTL)} soft_reboot $autoScripts $mode $vfs $seMode $xpHide",
+            30000L
+        )
+    }
+
+    fun rebootDevice(target: String): CmdResult {
+        if (target !in ALLOWED_REBOOT_TARGETS) {
+            return CmdResult(-1, "", "不支持的重启目标: $target")
+        }
+        val cmd = if (target.isEmpty()) "/system/bin/reboot" else "/system/bin/reboot $target"
+        return RootShell.exec(cmd, 10000L)
+    }
+
+    fun listModules(context: Context): List<ModuleItem> {
+        val p = pushCtlOnly(context)
+        if (p.code != 0) return emptyList()
+        val res = RootShell.exec("sh ${RootShell.shQuote(REMOTE_CTL)} list_modules")
+        if (res.code != 0) return emptyList()
+        return res.stdout.lines()
+            .filter { it.isNotBlank() }
+            .mapNotNull { line ->
+                val parts = line.split('\t')
+                if (parts.size < 14) return@mapNotNull null
+                ModuleItem(
+                    id = parts[0], name = parts[1], version = parts[2], author = parts[3], description = parts[4],
+                    enabled = parts[5] == "1", hasZygisk = parts[6] == "1", hasWebUi = parts[7] == "1",
+                    hasAction = parts[8] == "1", hasSystem = parts[9] == "1", hasSepolicy = parts[10] == "1",
+                    hasScripts = parts[11] == "1", hasManagerApk = parts[12] == "1", hasServiceSh = parts[13] == "1"
+                )
+            }
+    }
+
+    fun toggleModule(context: Context, id: String, enable: Boolean): CmdResult {
+        if (!isValidModId(id)) return CmdResult(-1, "", "非法模块 ID")
+        val p = pushCtlOnly(context)
+        if (p.code != 0) return p
+        return RootShell.exec("sh ${RootShell.shQuote(REMOTE_CTL)} toggle_module ${RootShell.shQuote(id)} ${if (enable) 1 else 0}")
+    }
+
+    fun uninstallModule(context: Context, id: String): CmdResult {
+        if (!isValidModId(id)) return CmdResult(-1, "", "非法模块 ID")
+        val p = pushCtlOnly(context)
+        if (p.code != 0) return p
+        return RootShell.exec("sh ${RootShell.shQuote(REMOTE_CTL)} uninstall_module ${RootShell.shQuote(id)}", 30000L)
+    }
+
+    fun installManagerApk(context: Context, id: String): CmdResult {
+        if (!isValidModId(id)) return CmdResult(-1, "", "非法模块 ID")
+        val p = pushCtlOnly(context)
+        if (p.code != 0) return p
+        return RootShell.exec("sh ${RootShell.shQuote(REMOTE_CTL)} install_manager ${RootShell.shQuote(id)}", 60000L)
+    }
+
+    fun runAction(context: Context, id: String): CmdResult {
+        if (!isValidModId(id)) return CmdResult(-1, "", "非法模块 ID")
+        val p = pushCtlOnly(context)
+        if (p.code != 0) return p
+        return RootShell.exec("sh ${RootShell.shQuote(REMOTE_CTL)} run_action ${RootShell.shQuote(id)}", 60000L)
+    }
+
+    fun runModScripts(context: Context, targetId: String = "all"): CmdResult {
+        val p = pushCtlOnly(context)
+        if (p.code != 0) return p
+        val safe = if (targetId == "all" || isValidModId(targetId)) targetId else "all"
+        return RootShell.exec("sh ${RootShell.shQuote(REMOTE_CTL)} run_mod_scripts ${RootShell.shQuote(safe)}", 45000L)
+    }
+
+    fun readModuleSepolicy(context: Context, id: String): String {
+        if (!isValidModId(id, forbidCore = false)) return "非法模块 ID"
+        val p = pushCtlOnly(context)
+        if (p.code != 0) return "推送控制脚本失败: ${p.stderr}"
+        return RootShell.exec("sh ${RootShell.shQuote(REMOTE_CTL)} read_sepolicy ${RootShell.shQuote(id)}")
+            .stdout.ifBlank { "(空)" }
+    }
+
+    fun readModuleSvcLog(context: Context, id: String): String {
+        if (!isValidModId(id, forbidCore = false)) return "非法模块 ID"
+        val p = pushCtlOnly(context)
+        if (p.code != 0) return "推送控制脚本失败: ${p.stderr}"
+        return RootShell.exec("sh ${RootShell.shQuote(REMOTE_CTL)} read_svc_log ${RootShell.shQuote(id)}")
+            .stdout.ifBlank { "(暂无脚本日志)" }
+    }
+
+    private fun isElfFile(file: File): Boolean {
+        if (file.length() < 4) return false
+        val magic = ByteArray(4)
+        val n = FileInputStream(file).use { it.read(magic) }
+        return n == 4 && magic[0] == 0x7F.toByte() && magic[1] == 'E'.code.toByte() &&
+            magic[2] == 'L'.code.toByte() && magic[3] == 'F'.code.toByte()
+    }
+
+    private fun openZipEntryStream(zf: ZipFile, entry: ZipArchiveEntry): InputStream {
+        return if (entry.method == ZipMethod.XZ.code) {
+            XZInputStream(zf.getRawInputStream(entry))
+        } else {
+            zf.getInputStream(entry)
+        }
+    }
+
+    private fun readEntryTextBounded(zf: ZipFile, entry: ZipArchiveEntry, maxBytes: Int = 64 * 1024): String {
+        val buf = ByteArray(4096)
+        val out = ByteArrayOutputStream()
+        openZipEntryStream(zf, entry).use { ins ->
+            while (out.size() < maxBytes) {
+                val n = ins.read(buf, 0, minOf(buf.size, maxBytes - out.size()))
+                if (n <= 0) break
+                out.write(buf, 0, n)
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
+    fun installModuleZip(context: Context, uri: Uri, onProgress: (String) -> Unit): InstallResult {
+        val tmpZip = File(context.cacheDir, "mod_input.zip")
+        val tarFile = File(context.cacheDir, "mod_install.tar")
+        val tmpEntry = File(context.cacheDir, "mod_entry.bin")
+        return try {
+            onProgress("正在读取模块压缩包...")
+            val rawIn = context.contentResolver.openInputStream(uri)
+                ?: return InstallResult(CmdResult(-1, "", "无法读取所选文件"))
+            rawIn.use { ins -> FileOutputStream(tmpZip).use { os -> ins.copyTo(os, 64 * 1024) } }
+
+            var modId = ""
+            var modName = ""
+            var entryCount = 0
+
+            ZipFile.builder().setFile(tmpZip).get().use { zf ->
+                var propEntry: ZipArchiveEntry? = null
+                var custEntry: ZipArchiveEntry? = null
+                val scan = zf.entries
+                while (scan.hasMoreElements()) {
+                    val e = scan.nextElement()
+                    if (e.isDirectory) continue
+                    val norm = normalizeEntryPath(e.name)
+                    if (norm == "module.prop") propEntry = e
+                    else if (norm == "customize.sh") custEntry = e
+                }
+
+                if (propEntry != null) {
+                    val text = readEntryTextBounded(zf, propEntry)
+                    for (line in text.lines()) {
+                        val trimmed = line.trim()
+                        if (trimmed.startsWith("id=")) modId = trimmed.removePrefix("id=").trim()
+                        if (trimmed.startsWith("name=")) modName = trimmed.removePrefix("name=").trim()
+                    }
+                }
+                val hasCustomize = (custEntry != null)
+
+                if (modId.isEmpty()) return InstallResult(CmdResult(-1, "", "无效模块：未在根目录找到 module.prop 或 id"))
+                if (modId == "rezygisk" || modId == "zygisksu") return InstallResult(CmdResult(-1, "", "不允许覆盖内置核心 $modId"))
+                if (!isValidModId(modId)) return InstallResult(CmdResult(-1, "", "非法模块 ID: $modId"))
+
+                val label = modName.ifEmpty { modId }
+                onProgress(if (hasCustomize) "正在解包并执行安装脚本 ($label)..." else "正在安装 $label ...")
+
+                TarArchiveOutputStream(BufferedOutputStream(FileOutputStream(tarFile))).use { tos ->
+                    tos.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX)
+                    tos.setBigNumberMode(TarArchiveOutputStream.BIGNUMBER_POSIX)
+
+                    val entries = zf.entries
+                    while (entries.hasMoreElements()) {
+                        val e = entries.nextElement()
+                        if (e.isDirectory) continue
+                        val name = normalizeEntryPath(e.name)
+                        if (name.isEmpty() || hasTraversalSegment(name)) continue
+                        if (!hasCustomize && (name.startsWith("META-INF/") || (name.startsWith("webroot/") && name.endsWith(".sha256")))) {
+                            continue
+                        }
+
+                        if (e.isUnixSymlink) {
+                            val linkTarget = runCatching { zf.getUnixSymlink(e) }.getOrNull().orEmpty()
+                            if (linkTarget.isNotEmpty()) {
+                                val symEntry = TarArchiveEntry(name, TarConstants.LF_SYMLINK)
+                                symEntry.linkName = linkTarget
+                                symEntry.mode = MODE_0777
+                                tos.putArchiveEntry(symEntry)
+                                tos.closeArchiveEntry()
+                                entryCount++
+                            }
+                            continue
+                        }
+
+                        openZipEntryStream(zf, e).use { ins ->
+                            FileOutputStream(tmpEntry).use { fos -> ins.copyTo(fos, 64 * 1024) }
+                        }
+                        val isExec = name.endsWith(".sh") || name.startsWith("bin/") ||
+                            (!name.endsWith(".so") && isElfFile(tmpEntry))
+                        val tarEntry = TarArchiveEntry(name)
+                        tarEntry.size = tmpEntry.length()
+                        tarEntry.mode = if (isExec) MODE_0755 else MODE_0644
+                        tos.putArchiveEntry(tarEntry)
+                        FileInputStream(tmpEntry).use { it.copyTo(tos, 64 * 1024) }
+                        tos.closeArchiveEntry()
+                        tmpEntry.delete()
+                        entryCount++
+                    }
+                    tos.finish()
+                }
+            }
+
+            if (entryCount == 0) return InstallResult(CmdResult(-1, "", "压缩包中没有可安装文件"))
+            val p = pushCtlOnly(context)
+            if (p.code != 0) return InstallResult(p, modId, modName.ifEmpty { modId })
+            val push = FileInputStream(tarFile).use {
+                RootShell.pushStream(it, "$REMOTE_PAYLOAD/mod_install.tar", "0644")
+            }
+            if (push.code != 0) return InstallResult(push, modId, modName.ifEmpty { modId })
+            val res = RootShell.exec(
+                "sh ${RootShell.shQuote(REMOTE_CTL)} install_module ${RootShell.shQuote(modId)}",
+                120000L
+            )
+            InstallResult(res, modId, modName.ifEmpty { modId })
+        } catch (e: Exception) {
+            InstallResult(CmdResult(-1, "", e.message ?: "安装异常"))
+        } finally {
+            tmpZip.delete()
+            tarFile.delete()
+            tmpEntry.delete()
+        }
+    }
+
+    fun stageModuleWebroot(context: Context, id: String): File? {
+        if (!isValidModId(id, forbidCore = false)) return null
+        val tmpTar = File(context.cacheDir, "webroot_$id.tar")
+        return try {
+            val webrootPath = RootShell.shQuote("/data/adb/modules/$id/webroot")
+            val dl = RootShell.execToFile("tar -cf - -C $webrootPath .", tmpTar, 30000L)
+            if (dl.code != 0 || !tmpTar.isFile || tmpTar.length() == 0L) return null
+
+            val destDir = File(context.cacheDir, "mod_webroot/$id")
+            destDir.deleteRecursively()
+            destDir.mkdirs()
+            val destCanonical = destDir.canonicalPath + File.separator
+            var fileCount = 0
+
+            TarArchiveInputStream(BufferedInputStream(FileInputStream(tmpTar))).use { tis ->
+                while (true) {
+                    val entry = tis.nextEntry ?: break
+                    if (!entry.isFile || !tis.canReadEntryData(entry)) continue
+                    val fullName = normalizeEntryPath(entry.name)
+                    if (fullName.isEmpty() || hasTraversalSegment(fullName)) continue
+                    val out = File(destDir, fullName).canonicalFile
+                    if (!out.path.startsWith(destCanonical)) continue
+                    out.parentFile?.mkdirs()
+                    FileOutputStream(out).use { fos -> tis.copyTo(fos, 64 * 1024) }
+                    fileCount++
+                }
+            }
+            if (fileCount > 0 && File(destDir, "index.html").isFile) destDir else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            tmpTar.delete()
+        }
+    }
+
+    private fun parseUidSet(raw: String?): Set<Int> =
+        (raw ?: "").split(',')
+            .mapNotNull { it.trim().toIntOrNull() }
+            .filter { it > 0 }
+            .toSet()
+
+    private fun pushSuAssets(context: Context): CmdResult {
+        val p = pushCtlOnly(context)
+        if (p.code != 0) return p
+        val ko = pushMatchedKos(context) {}
+        if (ko.code != 0) return ko
+        for (bin in listOf("bin/rs_su", "bin/rs_sud")) {
+            val res = try {
+                context.assets.open(bin).use {
+                    RootShell.pushStream(it, "$REMOTE_PAYLOAD/$bin", "0755")
+                }
+            } catch (e: Exception) {
+                return CmdResult(-1, "", "APK 缺少内置资源: $bin (${e.message})")
+            }
+            if (res.code != 0) return res
+        }
+        return CmdResult(0, "OK", "")
+    }
+
+    fun fetchSuStatus(context: Context): SuMgrStatus {
+        val p = pushCtlOnly(context)
+        if (p.code != 0) return SuMgrStatus()
+        val res = RootShell.exec("sh ${RootShell.shQuote(REMOTE_CTL)} su_status")
+        if (res.code != 0) return SuMgrStatus()
+        val map = mutableMapOf<String, String>()
+        for (line in res.stdout.lines()) {
+            val idx = line.indexOf('=')
+            if (idx > 0) map[line.substring(0, idx)] = line.substring(idx + 1).trim()
+        }
+        return SuMgrStatus(
+            daemonPid = map["SU_DAEMON_PID"] ?: "",
+            kernelReady = map["SU_KERNEL_READY"] == "1",
+            allowUids = parseUidSet(map["SU_ALLOW_UIDS"]),
+            kernelUids = parseUidSet(map["SU_KERNEL_UIDS"])
+        )
+    }
+
+    fun setSuAllowedUids(context: Context, uids: Set<Int>): CmdResult {
+        val clean = uids.filter { it > 0 }.sorted()
+        if (clean.isNotEmpty()) {
+            val push = pushSuAssets(context)
+            if (push.code != 0) return push
+        } else {
+            val p = pushCtlOnly(context)
+            if (p.code != 0) return p
+        }
+        val csv = clean.joinToString(",")
+        val seMode = getSeMode(context)
+        return RootShell.exec(
+            "sh ${RootShell.shQuote(REMOTE_CTL)} su_set_uids ${RootShell.shQuote(csv)} $seMode",
+            25000L
+        )
+    }
+
+    fun listInstalledAppsForSu(
+        context: Context,
+        allowedUids: Set<Int>,
+        includeSystem: Boolean
+    ): List<SuAppItem> {
+        val pm = context.packageManager
+        val selfPkg = context.packageName
+        return runCatching {
+            pm.getInstalledApplications(0)
+                .asSequence()
+                .filter { it.packageName != selfPkg && it.uid > 0 }
+                .map { ai ->
+                    val isSys = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                    SuAppItem(
+                        packageName = ai.packageName,
+                        label = runCatching { ai.loadLabel(pm).toString() }.getOrDefault(ai.packageName),
+                        uid = ai.uid,
+                        isSystem = isSys,
+                        allowed = ai.uid in allowedUids
+                    )
+                }
+                .filter { includeSystem || !it.isSystem || it.allowed }
+                .sortedWith(compareByDescending<SuAppItem> { it.allowed }.thenBy { it.label.lowercase() })
+                .toList()
+        }.getOrDefault(emptyList())
+    }
+
+    fun fetchLogs(context: Context): String {
+        val p = pushCtlOnly(context)
+        if (p.code != 0) return "推送控制脚本失败: ${p.stderr}"
+        val res = RootShell.exec("sh ${RootShell.shQuote(REMOTE_CTL)} logs")
+        return (res.stdout + if (res.stderr.isNotBlank()) "\n[stderr]\n${res.stderr}" else "").trim()
+    }
+}
