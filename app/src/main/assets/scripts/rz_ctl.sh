@@ -223,9 +223,99 @@ exec "$REAL_RP" "$@"
 RPSHIM
     chmod 0755 "$PAYLOAD/shims/resetprop"
   fi
+  rm -f "$PAYLOAD/shims/unzip" "$PAYLOAD/shims/getevent"
+  cat > "$PAYLOAD/shims/unzip" <<'UZSHIM'
+#!/system/bin/sh
+parse_unzip_args() {
+  j=0; dest="."; pipe=0; list_only=0; in_excl=0; got_zip=0; zip_arg=""
+  pats=""; excls=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -d) in_excl=0; shift; dest="${1:-.}";;
+      -d?*) in_excl=0; dest="${1#-d}";;
+      -x) in_excl=1;;
+      -p) in_excl=0; pipe=1;;
+      -l) in_excl=0; list_only=1;;
+      -*) in_excl=0
+          case "$1" in *j*) j=1;; esac
+          case "$1" in *p*) pipe=1;; esac
+          case "$1" in *l*) list_only=1;; esac ;;
+      *)
+        if [ "$in_excl" = "1" ]; then
+          excls="${excls:+$excls|}${1#./}"
+        elif [ "$got_zip" = "0" ]; then
+          got_zip=1
+          zip_arg="$1"
+        else
+          pats="${pats:+$pats|}${1#./}"
+        fi ;;
+    esac
+    shift
+  done
+}
+parse_unzip_args "$@"
+if [ -z "${UNPACK_DIR:-}" ] || [ ! -d "$UNPACK_DIR" ] || { [ -n "$zip_arg" ] && [ "$zip_arg" != "/data/local/tmp/rs_payload/dummy.zip" ] && [ -f "$zip_arg" ]; }; then
+  if [ -x /system/bin/unzip ]; then
+    exec /system/bin/unzip "$@"
+  elif [ -x /data/local/tmp/rs_payload/bin/busybox ]; then
+    exec /data/local/tmp/rs_payload/bin/busybox unzip "$@"
+  fi
+  exit 127
+fi
+if [ "$list_only" = "1" ]; then
+  (cd "$UNPACK_DIR" || exit 1; find . \( -type f -o -type l \) | sed 's|^\./||')
+  exit 0
+fi
+[ "$pipe" = "1" ] || mkdir -p "$dest" 2>/dev/null || true
+dest=$(/system/bin/readlink -f "$dest" 2>/dev/null || printf '%s' "$dest")
+set -f
+(
+  cd "$UNPACK_DIR" || exit 1
+  find . \( -type f -o -type l \) 2>/dev/null | sed 's|^\./||' | while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    keep=0
+    if [ -z "$pats" ]; then
+      keep=1
+    else
+      OLD_IFS="$IFS"; IFS='|'
+      for pat in $pats; do
+        [ -n "$pat" ] || continue
+        case "$pat" in */) pat="${pat}*" ;; esac
+        case "$rel" in $pat) keep=1; break ;; esac
+      done
+      IFS="$OLD_IFS"
+    fi
+    [ "$keep" = "1" ] || continue
+    if [ -n "$excls" ]; then
+      OLD_IFS="$IFS"; IFS='|'
+      for ep in $excls; do
+        [ -n "$ep" ] || continue
+        case "$ep" in */) ep="${ep}*" ;; esac
+        case "$rel" in $ep) keep=0; break ;; esac
+      done
+      IFS="$OLD_IFS"
+    fi
+    [ "$keep" = "1" ] || continue
+    if [ "$pipe" = "1" ]; then
+      cat "$rel"
+    elif [ "$j" = "1" ]; then
+      mkdir -p "$dest"
+      cp -af "$rel" "$dest/$(basename "$rel")"
+    else
+      mkdir -p "$dest/$(dirname "$rel")"
+      cp -af "$rel" "$dest/$rel"
+    fi
+  done
+)
+set +f
+exit 0
+UZSHIM
+  chmod 0755 "$PAYLOAD/shims/unzip"
+  rm -f "$PAYLOAD/shims/su"
+  [ -x "$PAYLOAD/bin/rs_su" ] && ln -sf "$PAYLOAD/bin/rs_su" "$PAYLOAD/shims/su"
   if [ -x "$PAYLOAD/bin/busybox" ]; then
     for app in $("$PAYLOAD/bin/busybox" --list 2>/dev/null); do
-      case "$app" in sh|ash|unshare|resetprop|su|mount|umount|chcon|runcon|setprop|getprop) continue ;; esac
+      case "$app" in sh|ash|unshare|resetprop|su|mount|umount|chcon|runcon|setprop|getprop|unzip|getevent) continue ;; esac
       [ -e "$PAYLOAD/shims/$app" ] || ln -sf "$PAYLOAD/bin/busybox" "$PAYLOAD/shims/$app"
     done
   fi
@@ -296,7 +386,13 @@ flatten_sepolicy() {
             [ "$in_brace" = "0" ] && slot=$((slot + 1))
           done
           for tt in $s_t; do for aa in $s_a; do printf 'typeattribute %s %s\n' "$tt" "$aa" >> "$out_tmp"; done; done ;;
-        allow)
+        permissive)
+          shift
+          for tok in "$@"; do
+            case "$tok" in "{"|"}") continue ;; *) printf 'permissive %s\n' "$tok" >> "$out_tmp" ;; esac
+          done ;;
+        allow|auditallow|dontaudit)
+          _av_op="$op"
           shift
           allow_line=$(printf '%s' "$*" | sed 's/:/ /g')
           set -- $allow_line
@@ -310,7 +406,23 @@ flatten_sepolicy() {
           if [ -n "$s_src" ] && [ -n "$s_tgt" ] && [ -n "$s_cls" ] && [ -n "$s_perm" ]; then
             for a in $s_src; do for b in $s_tgt; do for c in $s_cls; do for pm in $s_perm; do
               [ "$a" = "*" ] && a="domain"; [ "$b" = "*" ] && b="domain"
-              printf 'allow %s %s %s %s\n' "$a" "$b" "$c" "$pm" >> "$out_tmp"
+              printf '%s %s %s %s %s\n' "$_av_op" "$a" "$b" "$c" "$pm" >> "$out_tmp"
+            done; done; done; done
+          fi ;;
+        type_transition)
+          shift
+          tt_line=$(printf '%s' "$*" | sed 's/:/ /g')
+          set -- $tt_line
+          slot=0; in_brace=0; s_src=""; s_tgt=""; s_cls=""; s_new=""
+          for tok in "$@"; do
+            [ "$tok" = "{" ] && { in_brace=1; continue; }
+            [ "$tok" = "}" ] && { in_brace=0; slot=$((slot + 1)); continue; }
+            case "$slot" in 0) s_src="$s_src $tok";; 1) s_tgt="$s_tgt $tok";; 2) s_cls="$s_cls $tok";; 3) s_new="$s_new $tok";; esac
+            [ "$in_brace" = "0" ] && slot=$((slot + 1))
+          done
+          if [ "$slot" -eq 4 ] && [ -n "$s_src" ] && [ -n "$s_tgt" ] && [ -n "$s_cls" ] && [ -n "$s_new" ]; then
+            for a in $s_src; do for b in $s_tgt; do for c in $s_cls; do for nt in $s_new; do
+              printf 'type_transition %s %s %s %s\n' "$a" "$b" "$c" "$nt" >> "$out_tmp"
             done; done; done; done
           fi ;;
       esac
@@ -373,8 +485,58 @@ label_module_sysfile() {
   esac
 }
 
+emit_vfs_remove_rule() {
+  _rp="$1"; _rk="$2"
+  while :; do
+    case "$_rp" in
+      /) break ;;
+      */) _rp="${_rp%/}" ;;
+      *) break ;;
+    esac
+  done
+  case "$_rp" in ""|/) return 0 ;; esac
+  printf '%s\t-\t%s\n' "$_rp" "$_rk" >> "$VFS_RULES"
+  case "$_rp" in
+    /system/product/*|/system/vendor/*|/system/system_ext/*|/system/odm/*)
+      printf '/%s\t-\t%s\n' "${_rp#/system/}" "$_rk" >> "$VFS_RULES" ;;
+    /product/*|/vendor/*|/system_ext/*|/odm/*)
+      printf '/system%s\t-\t%s\n' "$_rp" "$_rk" >> "$VFS_RULES" ;;
+  esac
+}
+
+emit_module_remove_rules() {
+  _md="$1"
+  if [ -f "$_md/.rs_remove" ]; then
+    while IFS= read -r _rp || [ -n "$_rp" ]; do
+      [ -n "$_rp" ] || continue
+      [ -d "$_rp" ] && emit_vfs_remove_rule "$_rp" "remove_dir" || emit_vfs_remove_rule "$_rp" "remove"
+    done < "$_md/.rs_remove"
+  fi
+  if [ -f "$_md/.rs_replace" ]; then
+    while IFS= read -r _rp || [ -n "$_rp" ]; do
+      [ -n "$_rp" ] || continue
+      _has_file=0
+      if [ -d "$_md$_rp" ]; then
+        _chk=$(find "$_md$_rp" \( -type f -o -type l \) ! -name '.replace' 2>/dev/null | head -n 1)
+        [ -n "$_chk" ] && _has_file=1
+      fi
+      [ "$_has_file" = "1" ] && emit_vfs_remove_rule "$_rp" "replace_dir" || emit_vfs_remove_rule "$_rp" "remove_dir"
+    done < "$_md/.rs_replace"
+  fi
+  for _part in system vendor product system_ext odm; do
+    [ -d "$_md/$_part" ] || continue
+    find "$_md/$_part" -type f -name '.replace' 2>/dev/null | while IFS= read -r _rf; do
+      _rdir=$(dirname "$_rf")
+      _rel="${_rdir#$_md}"
+      _chk=$(find "$_rdir" \( -type f -o -type l \) ! -name '.replace' 2>/dev/null | head -n 1)
+      [ -n "$_chk" ] && emit_vfs_remove_rule "$_rel" "replace_dir" || emit_vfs_remove_rule "$_rel" "remove_dir"
+    done
+  done
+}
+
 emit_vfs_file_rule() {
   _f="$1"; _rel="$2"
+  [ "$(basename "$_f")" = ".replace" ] && return 0
   label_module_sysfile "$_f" "$_rel"
   printf '%s\t%s\n' "$_rel" "$_f" >> "$VFS_RULES"
   case "$_rel" in
@@ -470,6 +632,7 @@ build_vfs_rules_only() {
     id=$(basename "$d")
     case "$id" in .*|rezygisk|zygisksu) continue ;; esac
     [ -f "$d/disable" ] && continue
+    emit_module_remove_rules "$d"
     for part in system vendor product system_ext odm; do
       root="$d/$part"
       [ -d "$root" ] || continue
@@ -542,6 +705,7 @@ apply_both_mounts() {
       id=$(basename "$d")
       case "$id" in .*|rezygisk|zygisksu) continue ;; esac
       [ -f "$d/disable" ] && continue
+      [ "$part" = "system" ] && emit_module_remove_rules "$d"
       [ -d "$d/$part" ] || continue
       for item in "$d/$part"/*; do
         [ -e "$item" ] || [ -L "$item" ] || continue
@@ -1248,8 +1412,9 @@ EOS
     valid_mod_id "$ID" || { echo "ERR: 非法模块 ID: $ID"; rm -f "$TAR_FILE"; exit 1; }
     [ -f "$TAR_FILE" ] || { echo "ERR: 找不到安装载荷"; exit 2; }
     install_shims
-    UNPACK="$PAYLOAD/mod_unpack_$ID"; STAGE="$MODROOT/.tmp_$ID"; DEST="$MODROOT/$ID"
-    rm -rf "$UNPACK" "$STAGE"; mkdir -p "$UNPACK" "$STAGE" || { rm -f "$TAR_FILE"; exit 3; }
+    UNPACK="$PAYLOAD/mod_unpack_$ID"; STAGE="/data/adb/modules_update/$ID"; DEST="$MODROOT/$ID"
+    rm -rf "$UNPACK" "$STAGE" "$PAYLOAD/install.pid"
+    mkdir -p "$UNPACK" "/data/adb/modules_update" "$STAGE" || { rm -f "$TAR_FILE"; exit 3; }
     tar -xf "$TAR_FILE" -C "$UNPACK" 2>&1 || { echo "ERR: 解压载荷失败"; rm -rf "$UNPACK" "$STAGE" "$TAR_FILE"; exit 4; }
     rm -f "$TAR_FILE"
     [ -f "$UNPACK/module.prop" ] || { echo "ERR: 缺少 module.prop"; rm -rf "$UNPACK" "$STAGE"; exit 5; }
@@ -1259,143 +1424,106 @@ EOS
       RAN_CUSTOMIZE=1
       CUST_TMP="$PAYLOAD/mod_tmp_$ID"; rm -rf "$CUST_TMP"; mkdir -p "$CUST_TMP"
       cp -f "$UNPACK/module.prop" "$CUST_TMP/module.prop"
+      printf '\120\113\005\006\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' > "$PAYLOAD/dummy.zip"
+      chmod 0644 "$PAYLOAD/dummy.zip" 2>/dev/null || true
+
       if ! grep -Eq '^[[:space:]]*SKIPUNZIP=1' "$UNPACK/customize.sh"; then
         for item in "$UNPACK"/*; do
-          [ -e "$item" ] || continue
+          [ -e "$item" ] || [ -L "$item" ] || continue
           b=$(basename "$item")
           [ "$b" = "META-INF" ] && continue
           cp -af "$item" "$STAGE/"
         done
       fi
-      ABIS=$(get_cpu_abis); API_NUM=$(getprop ro.build.version.sdk); ARCH_VAL="arm64"; IS64_VAL=true
-      CUST_OUT=$( (
-        export PATH="$PAYLOAD/shims:$PATH"
-        export BOOTMODE=true MAGISK_VER="28.0" MAGISK_VER_CODE=28000 KSU="" APATCH="" API="$API_NUM" ARCH="$ARCH_VAL" IS64BIT="$IS64_VAL" MODID="$ID" NVBASE="/data/adb" MODPATH="$STAGE" TMPDIR="$CUST_TMP" ZIPFILE="$PAYLOAD/dummy.zip" UNPACK_DIR="$UNPACK" OUTFD=1
-        ui_print() { printf '%s\n' "$*"; }
-        abort() { printf 'ABORT: %s\n' "$*"; exit 1; }
-        mktouch() { mkdir -p "$(dirname "$1")"; touch "$1"; [ -n "$2" ] && chmod "$2" "$1"; }
-        grep_prop() {
-          REGEX="s/^$1=//p"
-          shift
-          if [ $# -eq 0 ]; then
-            cat /system/build.prop 2>/dev/null | tr -d '\r' | sed -n "$REGEX" | head -n 1
-          else
-            cat "$@" 2>/dev/null | tr -d '\r' | sed -n "$REGEX" | head -n 1
-          fi
-        }
-        set_perm() { chown "$2:$3" "$1" 2>/dev/null || true; chmod "$4" "$1" 2>/dev/null || true; [ -n "$5" ] && chcon "$5" "$1" 2>/dev/null || true; }
-        set_perm_recursive() { chown -R "$2:$3" "$1" 2>/dev/null || true; find "$1" -type d -exec chmod "$4" {} + 2>/dev/null || true; find "$1" -type f -exec chmod "$5" {} + 2>/dev/null || true; [ -n "$6" ] && chcon -R "$6" "$1" 2>/dev/null || true; }
-        sha256sum() {
-          _c_mode=0; _c_file=""
-          for _a in "$@"; do
-            case "$_a" in
-              -c|--check) _c_mode=1 ;;
-              -) _c_file="" ;;
-              -*) ;;
-              *) [ "$_c_mode" = "1" ] && _c_file="$_a" ;;
-            esac
-          done
-          if [ "$_c_mode" = "1" ]; then
-            _check_stream() {
-              _rc=0
-              while IFS= read -r _eh _ef || [ -n "$_eh" ]; do
-                [ -z "$_eh" ] && continue
-                case "$_eh" in \#*) continue ;; esac
-                _ef="${_ef#\*}"
-                [ -n "$_ef" ] || continue
-                _gh=$(/system/bin/sha256sum "$_ef" 2>/dev/null | awk '{print $1}')
-                [ "$_gh" = "$_eh" ] || { _rc=1; break; }
-              done
-              return $_rc
-            }
-            if [ -n "$_c_file" ]; then
-              [ -f "$_c_file" ] || return 1
-              _check_stream < "$_c_file"
-            else
-              _check_stream
-            fi
-            return $?
-          fi
-          /system/bin/sha256sum "$@"
-        }
-        unzip() {
-          j=0; dest="."; pipe=0; list_only=0; in_excl=0; got_zip=0
-          pats=""; excls=""
-          while [ $# -gt 0 ]; do
-            case "$1" in
-              -d) in_excl=0; shift; dest="${1:-.}";;
-              -d?*) in_excl=0; dest="${1#-d}";;
-              -x) in_excl=1;;
-              -p) in_excl=0; pipe=1;;
-              -l) in_excl=0; list_only=1;;
-              -*) in_excl=0
-                  case "$1" in *j*) j=1;; esac
-                  case "$1" in *p*) pipe=1;; esac
-                  case "$1" in *l*) list_only=1;; esac ;;
-              *)
-                if [ "$in_excl" = "1" ]; then
-                  excls="${excls:+$excls|}${1#./}"
-                elif [ "$got_zip" = "0" ]; then
-                  got_zip=1
-                else
-                  pats="${pats:+$pats|}${1#./}"
-                fi ;;
-            esac
-            shift
-          done
-          if [ "$list_only" = "1" ]; then
-            (cd "$UNPACK_DIR" || exit 1; find . -type f | sed 's|^\./||')
-            return 0
-          fi
-          [ "$pipe" = "1" ] || mkdir -p "$dest" 2>/dev/null || true
-          dest=$(/system/bin/readlink -f "$dest" 2>/dev/null || printf '%s' "$dest")
-          set -f
-          (
-            cd "$UNPACK_DIR" || exit 1
-            find . -type f 2>/dev/null | sed 's|^\./||' | while IFS= read -r rel; do
-              [ -n "$rel" ] || continue
-              keep=0
-              if [ -z "$pats" ]; then
-                keep=1
-              else
-                OLD_IFS="$IFS"; IFS='|'
-                for pat in $pats; do
-                  [ -n "$pat" ] || continue
-                  case "$pat" in */) pat="${pat}*" ;; esac
-                  case "$rel" in $pat) keep=1; break ;; esac
-                done
-                IFS="$OLD_IFS"
-              fi
-              [ "$keep" = "1" ] || continue
-              if [ -n "$excls" ]; then
-                OLD_IFS="$IFS"; IFS='|'
-                for ep in $excls; do
-                  [ -n "$ep" ] || continue
-                  case "$ep" in */) ep="${ep}*" ;; esac
-                  case "$rel" in $ep) keep=0; break ;; esac
-                done
-                IFS="$OLD_IFS"
-              fi
-              [ "$keep" = "1" ] || continue
-              if [ "$pipe" = "1" ]; then
-                cat "$rel"
-              elif [ "$j" = "1" ]; then
-                mkdir -p "$dest"
-                cp -af "$rel" "$dest/$(basename "$rel")"
-              else
-                mkdir -p "$dest/$(dirname "$rel")"
-                cp -af "$rel" "$dest/$rel"
-              fi
-            done
-          )
-          set +f
-          return 0
-        }
-        cd "$CUST_TMP" || exit 1; . "$UNPACK/customize.sh" </dev/null
-      ) 2>&1 )
-      CUST_RC=$?; rm -rf "$CUST_TMP" "$UNPACK"
-      [ "$CUST_RC" -eq 0 ] || { echo "ERR: customize.sh 失败 (rc=$CUST_RC)"; echo "$CUST_OUT"; rm -rf "$STAGE"; exit 6; }
-      [ -f "$STAGE/module.prop" ] || { echo "ERR: 未生成 module.prop"; echo "$CUST_OUT"; rm -rf "$STAGE"; exit 7; }
+
+      API_NUM=$(getprop ro.build.version.sdk)
+      cat > "$CUST_TMP/env.sh" <<ENVEOF
+export PATH="$PAYLOAD/shims:/system/bin:/system/xbin:/vendor/bin:\$PATH"
+export BOOTMODE=true MAGISK_VER="28.0" MAGISK_VER_CODE=28000 KSU="" APATCH=""
+export API="$API_NUM" ARCH="arm64" IS64BIT=true
+export MODID="$ID" NVBASE="/data/adb"
+export MODPATH="$STAGE" TMPDIR="$CUST_TMP"
+export ZIPFILE="$PAYLOAD/dummy.zip" UNPACK_DIR="$UNPACK" OUTFD=1
+export REPLACE="" REMOVE=""
+RS_PAYLOAD_DIR="$PAYLOAD"
+ENVEOF
+
+      cat > "$CUST_TMP/run_cust.sh" <<'RCUST'
+. "$1"
+echo "$$" > "$RS_PAYLOAD_DIR/install.pid"
+ui_print() { printf '%s\n' "$*"; }
+abort() { printf 'ABORT: %s\n' "$*"; exit 1; }
+mktouch() { mkdir -p "$(dirname "$1")"; touch "$1"; [ -n "${2:-}" ] && chmod "$2" "$1"; }
+grep_prop() {
+  REGEX="s/^$1=//p"
+  shift
+  if [ $# -eq 0 ]; then
+    cat /system/build.prop 2>/dev/null | tr -d '\r' | sed -n "$REGEX" | head -n 1
+  else
+    cat "$@" 2>/dev/null | tr -d '\r' | sed -n "$REGEX" | head -n 1
+  fi
+}
+set_perm() { chown "$2:$3" "$1" 2>/dev/null || true; chmod "$4" "$1" 2>/dev/null || true; [ -n "${5:-}" ] && chcon "$5" "$1" 2>/dev/null || true; }
+set_perm_recursive() { chown -R "$2:$3" "$1" 2>/dev/null || true; find "$1" -type d -exec chmod "$4" {} + 2>/dev/null || true; find "$1" -type f -exec chmod "$5" {} + 2>/dev/null || true; [ -n "${6:-}" ] && chcon -R "$6" "$1" 2>/dev/null || true; }
+sha256sum() {
+  _c_mode=0; _c_file=""
+  for _a in "$@"; do
+    case "$_a" in
+      -c|--check) _c_mode=1 ;;
+      -) _c_file="" ;;
+      -*) ;;
+      *) [ "$_c_mode" = "1" ] && _c_file="$_a" ;;
+    esac
+  done
+  if [ "$_c_mode" = "1" ]; then
+    _check_stream() {
+      _rc=0
+      while IFS= read -r _eh _ef || [ -n "$_eh" ]; do
+        [ -z "$_eh" ] && continue
+        case "$_eh" in \#*) continue ;; esac
+        _ef="${_ef#\*}"
+        [ -n "$_ef" ] || continue
+        _gh=$(/system/bin/sha256sum "$_ef" 2>/dev/null | awk '{print $1}')
+        [ "$_gh" = "$_eh" ] || { _rc=1; break; }
+      done
+      return $_rc
+    }
+    if [ -n "$_c_file" ]; then
+      [ -f "$_c_file" ] || return 1
+      _check_stream < "$_c_file"
+    else
+      _check_stream
+    fi
+    return $?
+  fi
+  /system/bin/sha256sum "$@"
+}
+unzip() { "$RS_PAYLOAD_DIR/shims/unzip" "$@"; }
+cd "$TMPDIR" || exit 1
+. "$UNPACK_DIR/customize.sh" </dev/null
+_cust_rc=$?
+if [ "$_cust_rc" -eq 0 ]; then
+  rm -f "$MODPATH/.rs_replace" "$MODPATH/.rs_remove"
+  if [ -n "${REPLACE:-}" ]; then
+    for _ri in $REPLACE; do
+      case "$_ri" in /*) printf '%s\n' "$_ri" >> "$MODPATH/.rs_replace" ;; esac
+    done
+  fi
+  if [ -n "${REMOVE:-}" ]; then
+    for _ri in $REMOVE; do
+      case "$_ri" in /*) printf '%s\n' "$_ri" >> "$MODPATH/.rs_remove" ;; esac
+    done
+  fi
+fi
+exit "$_cust_rc"
+RCUST
+      chmod 0755 "$CUST_TMP/run_cust.sh"
+
+      run_in_core /system/bin/sh "$CUST_TMP/run_cust.sh" "$CUST_TMP/env.sh" 2>&1
+      CUST_RC=$?
+      rm -rf "$CUST_TMP" "$UNPACK" "$PAYLOAD/install.pid"
+      [ "$CUST_RC" -eq 0 ] || { echo "ERR: customize.sh 失败 (rc=$CUST_RC)"; rm -rf "$STAGE"; exit 6; }
+      [ -f "$STAGE/module.prop" ] || { echo "ERR: 未生成 module.prop"; rm -rf "$STAGE"; exit 7; }
     else
       rm -rf "$STAGE"; mv "$UNPACK" "$STAGE"
       if [ -d "$STAGE/zygisk" ]; then
@@ -1413,7 +1541,6 @@ EOS
     fi
     [ -f "$STAGE/module.prop.bak" ] || cp -f "$STAGE/module.prop" "$STAGE/module.prop.bak" 2>/dev/null || true
     rm -rf "$DEST"; mv "$STAGE" "$DEST" || { echo "ERR: 写入 $DEST 失败"; rm -rf "$STAGE"; exit 8; }
-    [ -n "${CUST_OUT:-}" ] && printf '%s\n' "$CUST_OUT"
     echo "OK: 模块 $ID 已安装 (customize=$RAN_CUSTOMIZE)"; exit 0
     ;;
 

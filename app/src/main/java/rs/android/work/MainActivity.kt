@@ -1,8 +1,11 @@
 package rs.android.work
 
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -34,6 +37,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 private val KsuDarkScheme = darkColorScheme(
@@ -53,6 +57,15 @@ private data class WebUiTarget(
     val title: String,
     val moduleId: String,
     val localDir: File
+)
+
+private data class InstallUiState(
+    val lines: MutableList<String>,
+    val running: Boolean,
+    val success: Boolean?,
+    val cancelled: Boolean,
+    val modName: String = "",
+    val onCancel: () -> Unit
 )
 
 class MainActivity : ComponentActivity() {
@@ -105,6 +118,7 @@ fun ModulesToolboxApp() {
     var showTerminal by remember { mutableStateOf(false) }
     var rebootConfirm by remember { mutableStateOf<Pair<String, String>?>(null) }
     var webUiTarget by remember { mutableStateOf<WebUiTarget?>(null) }
+    var installUi by remember { mutableStateOf<InstallUiState?>(null) }
     var outputDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
     var uninstallTarget by remember { mutableStateOf<ModuleItem?>(null) }
     var suMgrStatus by remember { mutableStateOf(SuMgrStatus()) }
@@ -138,33 +152,58 @@ fun ModulesToolboxApp() {
         }
     }
 
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val zipPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null || isBusy) return@rememberLauncherForActivityResult
+        if (uri == null || isBusy || installUi != null) return@rememberLauncherForActivityResult
+        val logLines = mutableStateListOf<String>()
+        var currentProc: Process? = null
+        installUi = InstallUiState(
+            lines = logLines,
+            running = true,
+            success = null,
+            cancelled = false,
+            onCancel = {
+                installUi = installUi?.copy(cancelled = true)
+                scope.launch(Dispatchers.IO) {
+                    runCatching { RzManager.cancelModuleInstall() }
+                    runCatching { currentProc?.destroyForcibly() }
+                }
+            }
+        )
         scope.launch {
-            val active = AtomicBoolean(true)
-            busyText = context.getString(R.string.install_reading)
-            try {
-                val ir = withContext(Dispatchers.IO) {
-                    RzManager.installModuleZip(context, uri) { msg ->
-                        scope.launch(Dispatchers.Main) {
-                            if (active.get()) busyText = msg
+            val ir = withContext(Dispatchers.IO) {
+                RzManager.installModuleZip(
+                    context = context,
+                    uri = uri,
+                    onProgress = { msg ->
+                        mainHandler.post {
+                            logLines.add("> $msg")
+                            if (logLines.size > 1500) logLines.removeAt(0)
                         }
-                    }
+                    },
+                    onLogLine = { line ->
+                        mainHandler.post {
+                            logLines.add(line)
+                            if (logLines.size > 1500) logLines.removeAt(0)
+                        }
+                    },
+                    onProcessReady = { proc -> currentProc = proc }
+                )
+            }
+            val ok = (ir.result.code == 0)
+            if (ok) pendingReboot = true
+            mainHandler.post {
+                if (!ok && ir.result.stderr.isNotBlank()) {
+                    logLines.add(ir.result.stderr.trim())
                 }
-                if (ir.result.code == 0) {
-                    pendingReboot = true
-                    Toast.makeText(
-                        context,
-                        context.getString(R.string.install_done, ir.modName.ifBlank { ir.modId }),
-                        Toast.LENGTH_SHORT
-                    ).show()
-                } else {
-                    val body = (ir.result.stdout + if (ir.result.stderr.isNotBlank()) "\n${ir.result.stderr}" else "").trim()
-                    outputDialog = context.getString(R.string.install_failed) to body.ifBlank { "exit=${ir.result.code}" }
+                if (logLines.isEmpty() && !ok) {
+                    logLines.add("ERR: exit=${ir.result.code}")
                 }
-            } finally {
-                active.set(false)
-                busyText = null
+                installUi = installUi?.copy(
+                    running = false,
+                    success = ok,
+                    modName = ir.modName.ifBlank { ir.modId }
+                )
             }
             refreshAll(alsoModules = true)
         }
@@ -260,6 +299,26 @@ fun ModulesToolboxApp() {
 
     webUiTarget?.let { target ->
         WebUiScreen(title = target.title, moduleId = target.moduleId, localDir = target.localDir, onClose = { webUiTarget = null })
+        return
+    }
+
+    installUi?.let { st ->
+        ModuleInstallScreen(
+            state = st,
+            canSoftReboot = rzStatus?.zfTypeOk == true && rzStatus?.monitorRunning == true,
+            onCopy = {
+                val text = st.lines.joinToString("\n")
+                if (text.isNotBlank()) {
+                    clipboard.setText(AnnotatedString(text))
+                    Toast.makeText(context, context.getString(R.string.copied), Toast.LENGTH_SHORT).show()
+                }
+            },
+            onSoftReboot = {
+                installUi = null
+                showSoftRebootConfirm = true
+            },
+            onClose = { installUi = null }
+        )
         return
     }
 
@@ -1332,6 +1391,162 @@ private fun SettingsTab(
                     lineHeight = 15.sp,
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
                 )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ModuleInstallScreen(
+    state: InstallUiState,
+    canSoftReboot: Boolean,
+    onCopy: () -> Unit,
+    onSoftReboot: () -> Unit,
+    onClose: () -> Unit
+) {
+    val isZh = remember { Locale.getDefault().language == "zh" }
+    val scrollState = rememberScrollState()
+
+    BackHandler(enabled = true) {
+        if (!state.running) onClose()
+    }
+
+    LaunchedEffect(state.lines.size) {
+        scrollState.animateScrollTo(scrollState.maxValue)
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text(
+                            if (isZh) "安装模块" else "Installing Module",
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                        if (state.modName.isNotBlank()) {
+                            Text(
+                                state.modName,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    when {
+                        state.running -> CircularProgressIndicator(
+                            modifier = Modifier.padding(end = 16.dp).size(20.dp),
+                            strokeWidth = 2.dp
+                        )
+                        state.success == true -> Icon(
+                            Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = Color(0xFFA5D6A7),
+                            modifier = Modifier.padding(end = 16.dp)
+                        )
+                        else -> Icon(
+                            Icons.Rounded.Error,
+                            contentDescription = null,
+                            tint = Color(0xFFEF9A9A),
+                            modifier = Modifier.padding(end = 16.dp)
+                        )
+                    }
+                }
+            )
+        },
+        bottomBar = {
+            Surface(tonalElevation = 2.dp) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (state.running) {
+                        OutlinedButton(
+                            enabled = !state.cancelled,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFEF9A9A)),
+                            onClick = state.onCancel,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                if (state.cancelled) {
+                                    if (isZh) "正在停止..." else "Stopping..."
+                                } else {
+                                    if (isZh) "停止安装" else "Stop"
+                                }
+                            )
+                        }
+                    } else {
+                        OutlinedButton(
+                            enabled = state.lines.isNotEmpty(),
+                            onClick = onCopy
+                        ) {
+                            Text(stringResource(R.string.copy))
+                        }
+                        if (state.success == true && canSoftReboot) {
+                            FilledTonalButton(onClick = onSoftReboot) {
+                                Text(stringResource(R.string.reboot_soft))
+                            }
+                        }
+                        Spacer(Modifier.weight(1f))
+                        Button(onClick = onClose) {
+                            Text(if (isZh) "完成" else "Done")
+                        }
+                    }
+                }
+            }
+        }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (state.running) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+                ) {
+                    Text(
+                        if (isZh) "安装进行中 — 若日志提示按音量键选择，请直接按手机实体音量 + / - 键"
+                        else "Installing — if prompted, press physical Volume + / - keys",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
+            Surface(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xFF0B0D10)
+            ) {
+                SelectionContainer {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(scrollState)
+                            .padding(12.dp)
+                    ) {
+                        Text(
+                            text = state.lines.joinToString("\n"),
+                            color = Color(0xFFE0E6ED),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp
+                        )
+                    }
+                }
             }
         }
     }

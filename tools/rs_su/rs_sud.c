@@ -513,6 +513,16 @@ static void handle_client(int conn_fd) {
         umask((mode_t)(hdr.umask_val & 0777U));
         if (cwd[0]) (void)chdir(cwd);
 
+        if (hdr.target_uid == 2000U && strcmp(shell, "/system/bin/sh") == 0) {
+            int efd = open("/proc/self/attr/exec", O_WRONLY | O_CLOEXEC);
+            if (efd >= 0) {
+                const char *sh_ctx = "u:r:shell:s0";
+                ssize_t wr = write(efd, sh_ctx, strlen(sh_ctx));
+                (void)wr;
+                close(efd);
+            }
+        }
+
         if (hdr.supp_count > 0) {
             gid_t gs[RS_SU_MAX_SUPP];
             for (uint32_t i = 0; i < hdr.supp_count; i++) gs[i] = (gid_t)supp_gids[i];

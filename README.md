@@ -120,7 +120,7 @@ By combining a bilingual Material 3 app with silent in-memory policy patching (`
 # 4. Rebuild GKI 5.10 ~ 6.18 kernel module matrix (requires Docker + ddk-min)
 ./kernel/build_all_kmi.sh
 
-# 5. Build Android APK
+# 5. Build Android APK (note: steps 1~4 must run first locally; GitHub Actions builds all binaries & 8 KMIs from source automatically)
 ./gradlew assembleDebug
 ```
 

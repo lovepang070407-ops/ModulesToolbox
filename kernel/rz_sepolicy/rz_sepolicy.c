@@ -348,15 +348,68 @@ static int rz_add_type(struct policydb *db, const char *name,
 	return rz_add_type_ex(db, name, attr1, attr2, is_dom);
 }
 
-static int rz_add_allow_one(struct policydb *db, const char *src,
-			    const char *tgt, const char *cls, const char *perm)
+static int rz_avtab_insert_ordered(struct policydb *db, struct avtab_key *key, u32 data)
+{
+	struct avtab_node *cur, *prev, *newnode;
+	u32 hval;
+
+	if (!db->te_avtab.htable || !db->te_avtab.nslot)
+		return -EINVAL;
+
+	hval = rz_avtab_hash(key, db->te_avtab.mask);
+	for (prev = NULL, cur = db->te_avtab.htable[hval]; cur;
+	     prev = cur, cur = cur->next) {
+		if (key->source_type < cur->key.source_type)
+			break;
+		if (key->source_type == cur->key.source_type &&
+		    key->target_type < cur->key.target_type)
+			break;
+		if (key->source_type == cur->key.source_type &&
+		    key->target_type == cur->key.target_type &&
+		    key->target_class < cur->key.target_class)
+			break;
+		if (key->source_type == cur->key.source_type &&
+		    key->target_type == cur->key.target_type &&
+		    key->target_class == cur->key.target_class &&
+		    key->specified < cur->key.specified)
+			break;
+	}
+
+	newnode = kmem_cache_alloc(*p_avtab_node_cachep, GFP_KERNEL);
+	if (!newnode)
+		return -ENOMEM;
+
+	memset(newnode, 0, sizeof(*newnode));
+	newnode->key = *key;
+	newnode->datum.u.data = data;
+
+	if (prev) {
+		newnode->next = prev->next;
+		smp_wmb();
+		WRITE_ONCE(prev->next, newnode);
+	} else {
+		newnode->next = db->te_avtab.htable[hval];
+		smp_wmb();
+		WRITE_ONCE(db->te_avtab.htable[hval], newnode);
+	}
+	WRITE_ONCE(db->te_avtab.nel, db->te_avtab.nel + 1);
+
+	if (!p_avtab_search_node(&db->te_avtab, key))
+		return -EFAULT;
+	return 1;
+}
+
+static int rz_add_av_rule(struct policydb *db, const char *src,
+			  const char *tgt, const char *cls, const char *perm,
+			  u16 specified, bool clear_bit)
 {
 	struct type_datum *st, *tt;
 	struct class_datum *cd;
 	struct perm_datum *pd;
 	struct avtab_key key;
-	struct avtab_node *node, *cur, *prev, *newnode;
-	u32 bit, hval;
+	struct avtab_node *node;
+	u32 bit;
+	int ret;
 
 	st = rz_symtab_search(&db->p_types, src);
 	if (!st) {
@@ -392,60 +445,63 @@ static int rz_add_allow_one(struct policydb *db, const char *src,
 	key.source_type = (u16)st->value;
 	key.target_type = (u16)tt->value;
 	key.target_class = (u16)cd->value;
-	key.specified = AVTAB_ALLOWED;
+	key.specified = specified;
 
 	node = p_avtab_search_node(&db->te_avtab, &key);
 	if (node) {
-		WRITE_ONCE(node->datum.u.data, node->datum.u.data | bit);
+		u32 cur_val = READ_ONCE(node->datum.u.data);
+		u32 nxt_val = clear_bit ? (cur_val & ~bit) : (cur_val | bit);
+		WRITE_ONCE(node->datum.u.data, nxt_val);
 		return 1;
 	}
 
-	if (!db->te_avtab.htable || !db->te_avtab.nslot)
-		return -EINVAL;
-
-	hval = rz_avtab_hash(&key, db->te_avtab.mask);
-	for (prev = NULL, cur = db->te_avtab.htable[hval]; cur;
-	     prev = cur, cur = cur->next) {
-		if (key.source_type < cur->key.source_type)
-			break;
-		if (key.source_type == cur->key.source_type &&
-		    key.target_type < cur->key.target_type)
-			break;
-		if (key.source_type == cur->key.source_type &&
-		    key.target_type == cur->key.target_type &&
-		    key.target_class < cur->key.target_class)
-			break;
-		if (key.source_type == cur->key.source_type &&
-		    key.target_type == cur->key.target_type &&
-		    key.target_class == cur->key.target_class &&
-		    key.specified < cur->key.specified)
-			break;
-	}
-
-	newnode = kmem_cache_alloc(*p_avtab_node_cachep, GFP_KERNEL);
-	if (!newnode)
-		return -ENOMEM;
-
-	memset(newnode, 0, sizeof(*newnode));
-	newnode->key = key;
-	newnode->datum.u.data = bit;
-
-	if (prev) {
-		newnode->next = prev->next;
-		smp_wmb();
-		WRITE_ONCE(prev->next, newnode);
-	} else {
-		newnode->next = db->te_avtab.htable[hval];
-		smp_wmb();
-		WRITE_ONCE(db->te_avtab.htable[hval], newnode);
-	}
-	WRITE_ONCE(db->te_avtab.nel, db->te_avtab.nel + 1);
-
-	if (!p_avtab_search_node(&db->te_avtab, &key)) {
+	ret = rz_avtab_insert_ordered(db, &key, clear_bit ? ~bit : bit);
+	if (ret == -EFAULT)
 		pr_err("rz_sepolicy: SELF-CHECK FAILED for %s -> %s:%s\n", src, tgt, cls);
-		return -EFAULT;
+	return ret;
+}
+
+static int rz_add_allow_one(struct policydb *db, const char *src,
+			    const char *tgt, const char *cls, const char *perm)
+{
+	return rz_add_av_rule(db, src, tgt, cls, perm, AVTAB_ALLOWED, false);
+}
+
+static int rz_add_trans_rule(struct policydb *db, const char *src,
+			     const char *tgt, const char *cls, const char *new_type)
+{
+	struct type_datum *st, *tt, *nt;
+	struct class_datum *cd;
+	struct avtab_key key;
+	struct avtab_node *node;
+
+	st = rz_symtab_search(&db->p_types, src);
+	tt = (strcmp(tgt, "self") == 0) ? st : rz_symtab_search(&db->p_types, tgt);
+	cd = rz_symtab_search(&db->p_classes, cls);
+	nt = rz_symtab_search(&db->p_types, new_type);
+	if (!st || !tt || !cd || !nt)
+		return 0;
+
+	key.source_type = (u16)st->value;
+	key.target_type = (u16)tt->value;
+	key.target_class = (u16)cd->value;
+	key.specified = AVTAB_TRANSITION;
+
+	node = p_avtab_search_node(&db->te_avtab, &key);
+	if (node) {
+		WRITE_ONCE(node->datum.u.data, (u32)nt->value);
+		return 1;
 	}
-	return 1;
+	return rz_avtab_insert_ordered(db, &key, (u32)nt->value);
+}
+
+static int rz_set_permissive(struct policydb *db, const char *type_name)
+{
+	struct type_datum *td = rz_symtab_search(&db->p_types, type_name);
+
+	if (!td || td->value == 0 || td->value > db->p_types.nprim)
+		return 0;
+	return p_ebitmap_set_bit(&db->permissive_map, td->value - 1, 1) == 0 ? 1 : 0;
 }
 
 static int rz_apply_extra_file(struct policydb *db, const char *path)
@@ -510,9 +566,31 @@ static int rz_apply_extra_file(struct policydb *db, const char *path)
 		} else if (tc >= 3 && strcmp(toks[0], "typeattribute") == 0) {
 			if (rz_add_type_attr(db, toks[1], toks[2]) == 0)
 				extra++;
-		} else if (tc == 5 && strcmp(toks[0], "allow") == 0) {
+		} else if (tc >= 2 && strcmp(toks[0], "permissive") == 0) {
+			extra += rz_set_permissive(db, toks[1]);
+		} else if (tc == 5 && strcmp(toks[0], "type_transition") == 0) {
+			int r = rz_add_trans_rule(db, toks[1], toks[2], toks[3], toks[4]);
+			if (r < 0) {
+				vfree(buf);
+				return r;
+			}
+			if (r > 0)
+				extra++;
+		} else if (tc == 5 && (strcmp(toks[0], "allow") == 0 ||
+				       strcmp(toks[0], "auditallow") == 0 ||
+				       strcmp(toks[0], "dontaudit") == 0)) {
 			const char *perm = (strcmp(toks[4], "*") == 0) ? NULL : toks[4];
-			int r = rz_add_allow_one(db, toks[1], toks[2], toks[3], perm);
+			u16 spec = AVTAB_ALLOWED;
+			bool clr = false;
+			int r;
+
+			if (strcmp(toks[0], "auditallow") == 0) {
+				spec = AVTAB_AUDITALLOW;
+			} else if (strcmp(toks[0], "dontaudit") == 0) {
+				spec = AVTAB_AUDITDENY;
+				clr = true;
+			}
+			r = rz_add_av_rule(db, toks[1], toks[2], toks[3], perm, spec, clr);
 			if (r < 0) {
 				vfree(buf);
 				return r;

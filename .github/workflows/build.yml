@@ -13,16 +13,135 @@ on:
         required: false
         type: string
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 permissions:
   contents: read
 
 jobs:
+  build-ko:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        kmi:
+          - android12-5.10
+          - android13-5.10
+          - android13-5.15
+          - android14-5.15
+          - android14-6.1
+          - android15-6.6
+          - android16-6.12
+          - android17-6.18
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build ${{ matrix.kmi }} kernel modules
+        run: |
+          set -euo pipefail
+          chmod +x kernel/build_all_kmi.sh
+          rm -rf app/src/main/assets/ko
+          ./kernel/build_all_kmi.sh "${{ matrix.kmi }}"
+
+      - name: Upload ${{ matrix.kmi }} .ko artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ko-${{ matrix.kmi }}
+          path: app/src/main/assets/ko
+          retention-days: 1
+          if-no-files-found: error
+
+  build-native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure Rust toolchain & ninja
+        run: |
+          set -euo pipefail
+          if ! command -v ninja >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y ninja-build
+          fi
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup default stable
+          rustup target add aarch64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Build rs_su, rs_sud, resetprop & NyaZygisk
+        run: |
+          set -euo pipefail
+          chmod +x tools/rs_su/build_rs_su.sh tools/build_resetprop.sh tools/build_nyazygisk.sh
+          ./tools/rs_su/build_rs_su.sh
+          ./tools/build_resetprop.sh
+          ./tools/build_nyazygisk.sh
+
+          rm -rf ci_native
+          mkdir -p ci_native/bin ci_native/nyazygisk/bin ci_native/nyazygisk/lib64
+          cp -f app/src/main/assets/bin/rs_su app/src/main/assets/bin/rs_sud app/src/main/assets/bin/resetprop ci_native/bin/
+          cp -f app/src/main/assets/nyazygisk/bin/zygiskd64 app/src/main/assets/nyazygisk/bin/zygisk-ptrace64 ci_native/nyazygisk/bin/
+          cp -f app/src/main/assets/nyazygisk/lib64/libzygisk.so app/src/main/assets/nyazygisk/lib64/libsys_bridge.so ci_native/nyazygisk/lib64/
+          ls -lh ci_native/bin ci_native/nyazygisk/bin ci_native/nyazygisk/lib64
+
+      - name: Upload native binaries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-assets
+          path: ci_native
+          retention-days: 1
+          if-no-files-found: error
+
   build:
+    needs: [ build-ko, build-native ]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+
+      - name: Download compiled .ko matrix
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ko-*
+          path: app/src/main/assets/ko
+          merge-multiple: true
+
+      - name: Download compiled native binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: native-assets
+          path: app/src/main/assets
+
+      - name: Verify all assets
+        run: |
+          set -euo pipefail
+          chmod +x app/src/main/assets/bin/* app/src/main/assets/nyazygisk/bin/*
+          COUNT="$(find app/src/main/assets/ko -name '*.ko' | wc -l)"
+          echo "Found $COUNT .ko files"
+          [ "$COUNT" -eq 16 ] || { echo "Expected 16 .ko files, got $COUNT" >&2; exit 1; }
+          for f in \
+            app/src/main/assets/bin/busybox \
+            app/src/main/assets/bin/resetprop \
+            app/src/main/assets/bin/rs_su \
+            app/src/main/assets/bin/rs_sud \
+            app/src/main/assets/nyazygisk/bin/zygiskd64 \
+            app/src/main/assets/nyazygisk/bin/zygisk-ptrace64 \
+            app/src/main/assets/nyazygisk/lib64/libzygisk.so \
+            app/src/main/assets/nyazygisk/lib64/libsys_bridge.so \
+            app/src/main/assets/nyazygisk/module.prop \
+            app/src/main/assets/scripts/rz_ctl.sh; do
+            [ -s "$f" ] || { echo "Missing asset: $f" >&2; exit 1; }
+          done
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4

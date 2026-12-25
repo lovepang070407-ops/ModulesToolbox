@@ -402,7 +402,29 @@ object RzManager {
         return out.toString(Charsets.UTF_8.name())
     }
 
-    fun installModuleZip(context: Context, uri: Uri, onProgress: (String) -> Unit): InstallResult {
+    fun cancelModuleInstall() {
+        val qPayload = RootShell.shQuote(REMOTE_PAYLOAD)
+        val cmd = """
+            kill_tree() {
+              local _kp=${'$'}1 _ks=${'$'}2 _ck _kids
+              _kids=${'$'}(awk -v p="${'$'}_kp" '/^PPid:/ && ${'$'}2==p { split(FILENAME, a, "/"); print a[3] }' /proc/[0-9]*/status 2>/dev/null)
+              for _ck in ${'$'}_kids; do kill_tree "${'$'}_ck" "${'$'}_ks"; done
+              kill -"${'$'}_ks" "${'$'}_kp" 2>/dev/null || true
+            }
+            p=${'$'}(cat $qPayload/install.pid 2>/dev/null)
+            [ -n "${'$'}p" ] && { kill_tree "${'$'}p" TERM; sleep 0.2; kill_tree "${'$'}p" KILL; }
+            rm -f $qPayload/install.pid
+        """.trimIndent()
+        RootShell.exec(cmd, 8000L)
+    }
+
+    fun installModuleZip(
+        context: Context,
+        uri: Uri,
+        onProgress: (String) -> Unit,
+        onLogLine: ((String) -> Unit)? = null,
+        onProcessReady: ((Process) -> Unit)? = null
+    ): InstallResult {
         val tmpZip = File(context.cacheDir, "mod_input.zip")
         val tarFile = File(context.cacheDir, "mod_install.tar")
         val tmpEntry = File(context.cacheDir, "mod_entry.bin")
@@ -497,10 +519,12 @@ object RzManager {
                 RootShell.pushStream(it, "$REMOTE_PAYLOAD/mod_install.tar", "0644")
             }
             if (push.code != 0) return InstallResult(push, modId, modName.ifEmpty { modId })
-            val res = RootShell.exec(
-                "sh ${RootShell.shQuote(REMOTE_CTL)} install_module ${RootShell.shQuote(modId)}",
-                120000L
-            )
+            val cmd = "sh ${RootShell.shQuote(REMOTE_CTL)} install_module ${RootShell.shQuote(modId)}"
+            val res = if (onLogLine != null) {
+                RootShell.execStreaming(cmd, 600_000L, onLogLine, onProcessReady)
+            } else {
+                RootShell.exec(cmd, 120000L)
+            }
             InstallResult(res, modId, modName.ifEmpty { modId })
         } catch (e: Exception) {
             InstallResult(CmdResult(-1, "", e.message ?: "安装异常"))

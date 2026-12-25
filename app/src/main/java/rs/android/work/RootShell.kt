@@ -266,4 +266,45 @@ object RootShell {
             CmdResult(-1, "", e.message ?: "push exception")
         }
     }
+
+    fun execStreaming(
+        cmd: String,
+        timeoutMs: Long = 600_000L,
+        onLine: (String) -> Unit,
+        onProcessReady: ((Process) -> Unit)? = null
+    ): CmdResult {
+        val su = activeSuPath ?: return CmdResult(-1, "", "未获取 su 权限")
+        return try {
+            val p = ProcessBuilder(su, "-c", "$ENV_PREFIX$cmd")
+                .redirectErrorStream(true)
+                .start()
+            onProcessReady?.invoke(p)
+            val outBuf = StringBuilder()
+            val tOut = Thread {
+                runCatching {
+                    p.inputStream.bufferedReader().use { br ->
+                        while (true) {
+                            val line = br.readLine() ?: break
+                            if (outBuf.length < 256 * 1024) {
+                                if (outBuf.isNotEmpty()) outBuf.append('\n')
+                                outBuf.append(line)
+                            }
+                            onLine(line)
+                        }
+                    }
+                }
+            }
+            tOut.start()
+            val finished = p.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                p.destroyForcibly()
+                tOut.join(1000)
+                return CmdResult(-2, outBuf.toString(), "timeout", timedOut = true)
+            }
+            tOut.join(5000)
+            CmdResult(p.exitValue(), outBuf.toString(), "")
+        } catch (e: Exception) {
+            CmdResult(-1, "", e.message ?: "execStreaming exception")
+        }
+    }
 }

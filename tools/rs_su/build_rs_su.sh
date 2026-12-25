@@ -3,7 +3,18 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-NDK="$HOME/android-sdk/ndk/27.2.12479018"
+NDK="${NDK:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+  if [ -d "$HOME/android-sdk/ndk/27.2.12479018" ]; then
+    NDK="$HOME/android-sdk/ndk/27.2.12479018"
+  elif [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "$ANDROID_NDK_LATEST_HOME" ]; then
+    NDK="$ANDROID_NDK_LATEST_HOME"
+  else
+    _SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/android-sdk}}"
+    NDK="$(ls -d "$_SDK"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+  fi
+fi
+[ -n "$NDK" ] && [ -d "$NDK" ] || { echo "ERR: 未找到 Android NDK" >&2; exit 1; }
 BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 CC="$BIN/aarch64-linux-android26-clang"
 STRIP="$BIN/llvm-strip"

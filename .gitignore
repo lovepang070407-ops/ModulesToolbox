@@ -21,3 +21,10 @@ kernel/*/*.ko
 kernel/*/Module.symvers
 kernel/*/modules.order
 kernel/*/.*.cmd
+app/src/main/assets/ko/
+app/src/main/assets/bin/rs_su
+app/src/main/assets/bin/rs_sud
+app/src/main/assets/bin/resetprop
+app/src/main/assets/nyazygisk/bin/
+app/src/main/assets/nyazygisk/lib64/
+ci_native/

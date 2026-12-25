@@ -20,9 +20,20 @@ print("Standalone patch applied!")
 PY
 
 # 2. 编译 arm64-v8a
-export ANDROID_HOME="$HOME/android-sdk"
+export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/android-sdk}}"
 export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$HOME/.cargo/bin:$PATH"
-NDK="$ANDROID_HOME/ndk/27.2.12479018"
+NDK="${NDK:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+  if [ -d "$HOME/android-sdk/ndk/27.2.12479018" ]; then
+    NDK="$HOME/android-sdk/ndk/27.2.12479018"
+  elif [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "$ANDROID_NDK_LATEST_HOME" ]; then
+    NDK="$ANDROID_NDK_LATEST_HOME"
+  else
+    _SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/android-sdk}}"
+    NDK="$(ls -d "$_SDK"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+  fi
+fi
+[ -n "$NDK" ] && [ -d "$NDK" ] || { echo "ERR: 未找到 Android NDK" >&2; exit 1; }
 STRIP="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
 WORK_DIR="/data/system_de/0/.nz"
 VER="v2.7.0-standalone"

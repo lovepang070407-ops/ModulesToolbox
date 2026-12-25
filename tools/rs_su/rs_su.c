@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -94,10 +95,78 @@ static int ensure_valid_fd(int target_fd, int *opened_fd) {
     return null_fd;
 }
 
+static int run_local_root_shim(uint32_t target_uid, uint32_t target_gid,
+                               const uint32_t *supp_gids, uint32_t supp_count,
+                               uint32_t flags, const char *shell,
+                               const char *cmd, char *const *extra_args,
+                               uint32_t extra_argc) {
+    if (target_uid == 2000U && strcmp(shell, "/system/bin/sh") == 0) {
+        int efd = open("/proc/self/attr/exec", O_WRONLY | O_CLOEXEC);
+        if (efd >= 0) {
+            const char *sh_ctx = "u:r:shell:s0";
+            ssize_t wr = write(efd, sh_ctx, strlen(sh_ctx));
+            (void)wr;
+            close(efd);
+        }
+    }
+
+    if (supp_count > 0) {
+        gid_t gs[RS_SU_MAX_SUPP];
+        for (uint32_t i = 0; i < supp_count; i++) gs[i] = (gid_t)supp_gids[i];
+        (void)setgroups(supp_count, gs);
+    } else {
+        (void)setgroups(0, NULL);
+    }
+    (void)setgid((gid_t)target_gid);
+    (void)setuid((uid_t)target_uid);
+
+    if (!(flags & RS_SU_FLAG_PRESERVE_ENV)) {
+        unsetenv("LD_PRELOAD");
+        unsetenv("LD_LIBRARY_PATH");
+        setenv("SHELL", shell, 1);
+        if (!getenv("PATH")) {
+            setenv("PATH", "/system/bin:/system/xbin:/vendor/bin:/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin", 1);
+        }
+        if (target_uid == 0) {
+            setenv("HOME", "/", 1);
+            setenv("USER", "root", 1);
+            setenv("LOGNAME", "root", 1);
+        } else if (target_uid == 2000) {
+            setenv("USER", "shell", 1);
+            setenv("LOGNAME", "shell", 1);
+        }
+    }
+
+    char arg0[RS_SU_MAX_SHELL + 2];
+    if (flags & RS_SU_FLAG_LOGIN) {
+        const char *base = strrchr(shell, '/');
+        base = base ? base + 1 : shell;
+        snprintf(arg0, sizeof(arg0), "-%s", base);
+    } else {
+        snprintf(arg0, sizeof(arg0), "%s", shell);
+    }
+
+    char *exec_argv[RS_SU_MAX_ARGS + 4];
+    size_t ai = 0;
+    exec_argv[ai++] = arg0;
+    if (cmd) {
+        exec_argv[ai++] = "-c";
+        exec_argv[ai++] = (char *)cmd;
+    }
+    for (uint32_t i = 0; i < extra_argc; i++) {
+        exec_argv[ai++] = extra_args[i];
+    }
+    exec_argv[ai] = NULL;
+    execv(shell, exec_argv);
+    fprintf(stderr, "su: exec %s failed: %s\n", shell, strerror(errno));
+    return 127;
+}
+
 int main(int argc, char **argv) {
     const char *sock_name = g_sock_slot;
-    if (strncmp(sock_name, "RS_SU_SOCK_", 11) == 0 &&
-        strncmp(sock_name + 11, "SLOT_", 5) == 0) {
+    bool unconfigured = (strncmp(sock_name, "RS_SU_SOCK_", 11) == 0 &&
+                         strncmp(sock_name + 11, "SLOT_", 5) == 0);
+    if (unconfigured && (getuid() != 0 || geteuid() != 0)) {
         fprintf(stderr, "su: client not configured\n");
         return 1;
     }
@@ -217,6 +286,11 @@ int main(int argc, char **argv) {
     }
 
     if (!gid_set) target_gid = target_uid;
+
+    if (unconfigured) {
+        return run_local_root_shim(target_uid, target_gid, supp_gids, supp_count,
+                                   flags, shell, cmd, extra_args, extra_argc);
+    }
 
     char cwd[RS_SU_MAX_CWD];
     cwd[0] = '\0';
