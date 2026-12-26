@@ -1,0 +1,1664 @@
+#!/system/bin/sh
+
+unset LD_PRELOAD LD_LIBRARY_PATH
+export PATH="/system/bin:/system/xbin:/vendor/bin:$PATH"
+
+MODROOT="/data/adb/modules"
+CORE_ID="zygisksu"
+MODDIR="$MODROOT/$CORE_ID"
+WORKDIR="/data/system_de/0/.nz"
+PAYLOAD="${RS_PAYLOAD:-$(cd "$(dirname "$0")/.." && pwd)}"
+MON_LOG="$PAYLOAD/stage.log"
+REBOOT_LOG="$PAYLOAD/last_inject.log"
+LOADED_STAMP="$PAYLOAD/.loaded_mods"
+VFS_RULES="$PAYLOAD/vfs.rules"
+VFS_HASH_FILE="$PAYLOAD/.vfs_hash"
+VFS_STATE_FILE="$PAYLOAD/.vfs_state"
+OVL_LIST="$PAYLOAD/.ovl_mounts"
+SU_STATE="${RS_SU_STATE:-/data/adb/.rs_st}"
+SU_ALLOW_FILE="$SU_STATE/allow.uids"
+SU_DIR_FILE="$SU_STATE/dir_name"
+SU_SOCK_FILE="$SU_STATE/sock_name"
+SU_PID_FILE="$SU_STATE/rs_sud.pid"
+D2O_DIR_FILE="$SU_STATE/d2o_dir"
+SELF_UID_FILE="$SU_STATE/self.uid"
+SU_LOG="$PAYLOAD/sud.log"
+SOFT_REBOOT_SH="$PAYLOAD/soft_reboot.sh"
+mkdir -p "$PAYLOAD" 2>/dev/null || true
+chmod 0700 "$PAYLOAD" 2>/dev/null || true
+if [ -n "${RS_SELF_UID:-}" ]; then
+  mkdir -p "$SU_STATE" 2>/dev/null || true
+  chown 0:0 "$SU_STATE" 2>/dev/null || true
+  chmod 0700 "$SU_STATE" 2>/dev/null || true
+  printf '%s' "$RS_SELF_UID" > "$SELF_UID_FILE" 2>/dev/null || true
+  chmod 0600 "$SELF_UID_FILE" 2>/dev/null || true
+fi
+
+CMD="${1:-status}"
+ARG2="${2:-}"
+ARG3="${3:-}"
+ARG4="${4:-}"
+ARG5="${5:-}"
+ARG6="${6:-}"
+
+get_tracer() { awk '/^TracerPid:/{print $2}' /proc/1/status 2>/dev/null; }
+
+get_pid1_bridge() {
+  c=$(grep -c 'sys_bridge' /proc/1/maps 2>/dev/null || true)
+  [ -z "$c" ] && c=0
+  echo "$c"
+}
+
+find_procs_by_exe() {
+  _name="$1"
+  _want_ppid="${2:-}"
+  _pids=$(ls -l /proc/[0-9]*/exe 2>/dev/null | awk -v n="$_name" -v self="$$" '
+    $(NF-1) == "->" || $(NF-2) == "->" {
+      tgt = ($(NF-1) == "->") ? $NF : $(NF-1)
+      if (tgt ~ ("/" n "$")) {
+        for (i = 1; i <= NF; i++) {
+          if ($i ~ /^\/proc\/[0-9]+\/exe$/) {
+            p = $i
+            sub(/^\/proc\//, "", p)
+            sub(/\/exe$/, "", p)
+            if (p != self) print p
+            break
+          }
+        }
+      }
+    }')
+  for _p in $_pids; do
+    if [ -n "$_want_ppid" ]; then
+      _pp=$(awk '/^PPid:/{print $2}' "/proc/$_p/status" 2>/dev/null)
+      [ "$_pp" = "$_want_ppid" ] || continue
+    fi
+    printf '%s\n' "$_p"
+  done
+}
+
+get_nya_pids() {
+  M=$(find_procs_by_exe zygiskd64 1 | head -n 1)
+  D=""
+  [ -n "$M" ] && D=$(find_procs_by_exe zygiskd64 "$M" | head -n 1)
+  echo "$M $D"
+}
+
+check_context_state() {
+  _ctx="$1"
+  _err=$( (printf '%s' "$_ctx" > /sys/fs/selinux/context) 2>&1 ) && { echo "ok"; return 0; }
+  case "$_err" in
+    *"Invalid argument"*|*"invalid"*) echo "invalid" ;;
+    *) echo "denied" ;;
+  esac
+}
+
+check_rs_core_domain() {
+  _st=$(check_context_state 'u:r:rs_core:s0')
+  if [ "$_st" = "ok" ]; then
+    echo 1
+  elif [ "$_st" = "denied" ] && command -v runcon >/dev/null 2>&1 && runcon u:r:rs_core:s0 /system/bin/true 2>/dev/null; then
+    echo 1
+  else
+    echo 0
+  fi
+}
+
+check_zygisk_file_type() {
+  _st1=$(check_context_state 'u:object_r:zygisk_file:s0')
+  _st2=$(check_context_state 'u:r:rs_core:s0')
+  if [ "$_st1" = "ok" ] && [ "$_st2" = "ok" ]; then
+    echo 1
+  elif [ "$_st1" = "denied" ] && [ "$_st2" = "denied" ] && command -v runcon >/dev/null 2>&1 && runcon u:r:rs_core:s0 /system/bin/true 2>/dev/null; then
+    echo 1
+  else
+    echo 0
+  fi
+}
+
+run_in_core() {
+  if [ "$(check_rs_core_domain)" = "1" ] && command -v runcon >/dev/null 2>&1; then
+    runcon u:r:rs_core:s0 "$@"
+  else
+    "$@"
+  fi
+}
+
+valid_mod_id() {
+  case "$1" in ""|.|..|rezygisk|zygisksu|*/*) return 1 ;; esac
+  printf '%s\n' "$1" | grep -Eq '^[A-Za-z0-9._-]+$'
+}
+
+clean_val() { printf '%s' "$1" | tr '\t\r\n' '   '; }
+
+get_cpu_abis() {
+  P1=$(getprop ro.system.product.cpu.abilist)
+  P2=$(getprop ro.product.cpu.abilist)
+  if [ "${#P2}" -gt "${#P1}" ]; then printf '%s' "$P2"; else printf '%s' "$P1"; fi
+}
+
+atomic_cp() {
+  src="$1"; dst="$2"; mode="$3"; ctx="$4"
+  tmp="${dst}.rs_new"
+  rm -f "$tmp"
+  cp -f "$src" "$tmp" || return 1
+  chown 0:0 "$tmp" 2>/dev/null || true
+  chmod "$mode" "$tmp" || { rm -f "$tmp"; return 1; }
+  [ -n "$ctx" ] && chcon "$ctx" "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$dst" || { rm -f "$tmp"; return 1; }
+  return 0
+}
+
+install_shims() {
+  mkdir -p "$PAYLOAD/shims"
+  cat > "$PAYLOAD/shims/unshare" <<'USHIM'
+#!/system/bin/sh
+ARGS=""; NEED_SLAVE=0; HAVE_M=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --propagation)
+      shift
+      if [ $# -gt 0 ]; then
+        case "$1" in slave|rslave) NEED_SLAVE=1 ;; esac
+        shift
+      fi
+      ;;
+    --propagation=*)
+      case "${1#--propagation=}" in slave|rslave) NEED_SLAVE=1 ;; esac
+      shift
+      ;;
+    -m) HAVE_M=1; ARGS="$ARGS -m"; shift ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+if [ "$HAVE_M" = "1" ] && [ "$NEED_SLAVE" = "1" ]; then
+  exec /system/bin/unshare $ARGS /system/bin/sh -c 'mount --make-rslave / 2>/dev/null || true; exec "$@"' _ "$@"
+else
+  exec /system/bin/unshare $ARGS "$@"
+fi
+USHIM
+  chmod 0755 "$PAYLOAD/shims/unshare"
+  if [ -x "$PAYLOAD/bin/resetprop" ]; then
+    printf '#!/system/bin/sh\nREAL_RP="%s/bin/resetprop"\n' "$PAYLOAD" > "$PAYLOAD/shims/resetprop"
+    cat >> "$PAYLOAD/shims/resetprop" <<'RPSHIM' 
+[ -x "$REAL_RP" ] || exit 127
+
+if [ "${1:-}" = "-w" ]; then
+  _name="${2:-}"
+  [ -n "$_name" ] || exit 1
+  if [ $# -ge 3 ]; then
+    _old="$3"
+    _i=0
+    while [ "$_i" -lt 300 ]; do
+      _cur=$(/system/bin/getprop "$_name" 2>/dev/null)
+      if [ -n "$_cur" ] && [ "$_cur" != "$_old" ]; then
+        exit 0
+      fi
+      sleep 0.2
+      _i=$((_i + 1))
+    done
+    exit 1
+  else
+    _i=0
+    while [ "$_i" -lt 300 ]; do
+      _cur=$(/system/bin/getprop "$_name" 2>/dev/null)
+      [ -n "$_cur" ] && exit 0
+      sleep 0.2
+      _i=$((_i + 1))
+    done
+    exit 1
+  fi
+fi
+
+if [ "${1:-}" = "-n" ] && [ $# -eq 3 ]; then
+  case "$2" in
+    -*) ;;
+    *)
+      "$REAL_RP" --stealth "$2" "$3" || exec "$REAL_RP" -n "$2" "$3"
+      exit $?
+      ;;
+  esac
+fi
+
+if [ $# -eq 2 ]; then
+  case "$1" in
+    -*) ;;
+    *)
+      "$REAL_RP" --stealth "$1" "$2" || exec "$REAL_RP" -n "$1" "$2"
+      exit $?
+      ;;
+  esac
+fi
+
+exec "$REAL_RP" "$@"
+RPSHIM
+    chmod 0755 "$PAYLOAD/shims/resetprop"
+  fi
+  rm -f "$PAYLOAD/shims/unzip" "$PAYLOAD/shims/getevent"
+  printf '#!/system/bin/sh\nDUMMY_ZIP="%s/dummy.zip"\nBB_BIN="%s/bin/busybox"\n' "$PAYLOAD" "$PAYLOAD" > "$PAYLOAD/shims/unzip"
+  cat >> "$PAYLOAD/shims/unzip" <<'UZSHIM'
+parse_unzip_args() {
+  j=0; dest="."; pipe=0; list_only=0; in_excl=0; got_zip=0; zip_arg=""
+  pats=""; excls=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -d) in_excl=0; shift; dest="${1:-.}";;
+      -d?*) in_excl=0; dest="${1#-d}";;
+      -x) in_excl=1;;
+      -p) in_excl=0; pipe=1;;
+      -l) in_excl=0; list_only=1;;
+      -*) in_excl=0
+          case "$1" in *j*) j=1;; esac
+          case "$1" in *p*) pipe=1;; esac
+          case "$1" in *l*) list_only=1;; esac ;;
+      *)
+        if [ "$in_excl" = "1" ]; then
+          excls="${excls:+$excls|}${1#./}"
+        elif [ "$got_zip" = "0" ]; then
+          got_zip=1
+          zip_arg="$1"
+        else
+          pats="${pats:+$pats|}${1#./}"
+        fi ;;
+    esac
+    shift
+  done
+}
+parse_unzip_args "$@"
+if [ -z "${UNPACK_DIR:-}" ] || [ ! -d "$UNPACK_DIR" ] || { [ -n "$zip_arg" ] && [ "$zip_arg" != "$DUMMY_ZIP" ] && [ -f "$zip_arg" ]; }; then
+  if [ -x /system/bin/unzip ]; then
+    exec /system/bin/unzip "$@"
+  elif [ -x "$BB_BIN" ]; then
+    exec "$BB_BIN" unzip "$@"
+  fi
+  exit 127
+fi
+if [ "$list_only" = "1" ]; then
+  (cd "$UNPACK_DIR" || exit 1; find . \( -type f -o -type l \) | sed 's|^\./||')
+  exit 0
+fi
+[ "$pipe" = "1" ] || mkdir -p "$dest" 2>/dev/null || true
+dest=$(/system/bin/readlink -f "$dest" 2>/dev/null || printf '%s' "$dest")
+set -f
+(
+  cd "$UNPACK_DIR" || exit 1
+  find . \( -type f -o -type l \) 2>/dev/null | sed 's|^\./||' | while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    keep=0
+    if [ -z "$pats" ]; then
+      keep=1
+    else
+      OLD_IFS="$IFS"; IFS='|'
+      for pat in $pats; do
+        [ -n "$pat" ] || continue
+        case "$pat" in */) pat="${pat}*" ;; esac
+        case "$rel" in $pat) keep=1; break ;; esac
+      done
+      IFS="$OLD_IFS"
+    fi
+    [ "$keep" = "1" ] || continue
+    if [ -n "$excls" ]; then
+      OLD_IFS="$IFS"; IFS='|'
+      for ep in $excls; do
+        [ -n "$ep" ] || continue
+        case "$ep" in */) ep="${ep}*" ;; esac
+        case "$rel" in $ep) keep=0; break ;; esac
+      done
+      IFS="$OLD_IFS"
+    fi
+    [ "$keep" = "1" ] || continue
+    if [ "$pipe" = "1" ]; then
+      cat "$rel"
+    elif [ "$j" = "1" ]; then
+      mkdir -p "$dest"
+      cp -af "$rel" "$dest/$(basename "$rel")"
+    else
+      mkdir -p "$dest/$(dirname "$rel")"
+      cp -af "$rel" "$dest/$rel"
+    fi
+  done
+)
+set +f
+exit 0
+UZSHIM
+  chmod 0755 "$PAYLOAD/shims/unzip"
+  rm -f "$PAYLOAD/shims/su"
+  [ -x "$PAYLOAD/bin/rs_su" ] && ln -sf "$PAYLOAD/bin/rs_su" "$PAYLOAD/shims/su"
+  if [ -x "$PAYLOAD/bin/busybox" ]; then
+    for app in $("$PAYLOAD/bin/busybox" --list 2>/dev/null); do
+      case "$app" in sh|ash|unshare|resetprop|su|mount|umount|chcon|runcon|setprop|getprop|unzip|getevent) continue ;; esac
+      [ -e "$PAYLOAD/shims/$app" ] || ln -sf "$PAYLOAD/bin/busybox" "$PAYLOAD/shims/$app"
+    done
+  fi
+}
+
+write_core_mode_config() {
+  want_mode="$1"
+  mkdir -p "$WORKDIR"
+  chown 0:0 "$WORKDIR" 2>/dev/null || true
+  chmod 0700 "$WORKDIR" 2>/dev/null || true
+  chcon u:object_r:system_file:s0 "$WORKDIR" 2>/dev/null || true
+  if [ "$want_mode" = "ptrace" ]; then printf 'init_agent=0\n' > "$WORKDIR/config.prop.rs_new"
+  else printf 'init_agent=1\n' > "$WORKDIR/config.prop.rs_new"; fi
+  chown 0:0 "$WORKDIR/config.prop.rs_new" 2>/dev/null || true
+  chmod 0600 "$WORKDIR/config.prop.rs_new" 2>/dev/null || true
+  chcon u:object_r:system_file:s0 "$WORKDIR/config.prop.rs_new" 2>/dev/null || true
+  mv -f "$WORKDIR/config.prop.rs_new" "$WORKDIR/config.prop"
+}
+
+sync_bridge_files() {
+  want_mode="$1"
+  rm -rf "$MODDIR/lib" "$MODDIR/bin/zygiskd32" "$MODDIR/bin/zygisk-ptrace32" "$WORKDIR/lib"
+  if [ "$want_mode" = "ptrace" ]; then
+    rm -f "$MODDIR/lib64/libsys_bridge.so" "$WORKDIR/lib64/libsys_bridge.so"
+  else
+    [ -f "$PAYLOAD/nyazygisk/lib64/libsys_bridge.so" ] && \
+      atomic_cp "$PAYLOAD/nyazygisk/lib64/libsys_bridge.so" "$MODDIR/lib64/libsys_bridge.so" 0644 u:object_r:system_lib_file:s0
+  fi
+}
+
+flatten_sepolicy() {
+  out="$1"; out_tmp="${out}.tmp"; : > "$out_tmp"; set +f
+  for d in "$MODROOT"/*; do
+    [ -d "$d" ] || continue
+    id=$(basename "$d")
+    case "$id" in .*|rezygisk|zygisksu) continue ;; esac
+    [ -f "$d/disable" ] && continue
+    [ -f "$d/sepolicy.rule" ] || continue
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%%#*}"
+      line=$(printf '%s' "$line" | tr -d '\r;')
+      [ -z "$line" ] && continue
+      case "$line" in *"~"*) continue ;; esac
+      spaced=$(printf '%s' "$line" | sed 's/{/ { /g; s/}/ } /g; s/,/ /g')
+      set -f; set -- $spaced; op="${1:-}"
+      case "$op" in
+        type)
+          shift; tname="${1:-}"; [ -n "$tname" ] && shift || { set +f; continue; }
+          attrs=""
+          for tok in "$@"; do
+            case "$tok" in "{"|"}") continue ;; *) attrs="$attrs $tok" ;; esac
+          done
+          set -- $attrs
+          if [ $# -eq 0 ]; then
+            printf 'type %s\n' "$tname" >> "$out_tmp"
+          else
+            a1="$1"; a2="${2:-}"
+            [ -n "$a2" ] && printf 'type %s %s %s\n' "$tname" "$a1" "$a2" >> "$out_tmp" || printf 'type %s %s\n' "$tname" "$a1" >> "$out_tmp"
+            shift; [ -n "$a2" ] && shift
+            for extra_a in "$@"; do printf 'typeattribute %s %s\n' "$tname" "$extra_a" >> "$out_tmp"; done
+          fi ;;
+        typeattribute|attradd)
+          shift; slot=0; in_brace=0; s_t=""; s_a=""
+          for tok in "$@"; do
+            [ "$tok" = "{" ] && { in_brace=1; continue; }
+            [ "$tok" = "}" ] && { in_brace=0; slot=$((slot + 1)); continue; }
+            [ "$slot" = "0" ] && s_t="$s_t $tok"; [ "$slot" = "1" ] && s_a="$s_a $tok"
+            [ "$in_brace" = "0" ] && slot=$((slot + 1))
+          done
+          for tt in $s_t; do for aa in $s_a; do printf 'typeattribute %s %s\n' "$tt" "$aa" >> "$out_tmp"; done; done ;;
+        permissive)
+          shift
+          for tok in "$@"; do
+            case "$tok" in "{"|"}") continue ;; *) printf 'permissive %s\n' "$tok" >> "$out_tmp" ;; esac
+          done ;;
+        allow|auditallow|dontaudit)
+          _av_op="$op"
+          shift
+          allow_line=$(printf '%s' "$*" | sed 's/:/ /g')
+          set -- $allow_line
+          slot=0; in_brace=0; s_src=""; s_tgt=""; s_cls=""; s_perm=""
+          for tok in "$@"; do
+            [ "$tok" = "{" ] && { in_brace=1; continue; }
+            [ "$tok" = "}" ] && { in_brace=0; slot=$((slot + 1)); continue; }
+            case "$slot" in 0) s_src="$s_src $tok";; 1) s_tgt="$s_tgt $tok";; 2) s_cls="$s_cls $tok";; 3) s_perm="$s_perm $tok";; esac
+            [ "$in_brace" = "0" ] && slot=$((slot + 1))
+          done
+          if [ -n "$s_src" ] && [ -n "$s_tgt" ] && [ -n "$s_cls" ] && [ -n "$s_perm" ]; then
+            for a in $s_src; do for b in $s_tgt; do for c in $s_cls; do for pm in $s_perm; do
+              [ "$a" = "*" ] && a="domain"; [ "$b" = "*" ] && b="domain"
+              printf '%s %s %s %s %s\n' "$_av_op" "$a" "$b" "$c" "$pm" >> "$out_tmp"
+            done; done; done; done
+          fi ;;
+        type_transition)
+          shift
+          tt_line=$(printf '%s' "$*" | sed 's/:/ /g')
+          set -- $tt_line
+          slot=0; in_brace=0; s_src=""; s_tgt=""; s_cls=""; s_new=""
+          for tok in "$@"; do
+            [ "$tok" = "{" ] && { in_brace=1; continue; }
+            [ "$tok" = "}" ] && { in_brace=0; slot=$((slot + 1)); continue; }
+            case "$slot" in 0) s_src="$s_src $tok";; 1) s_tgt="$s_tgt $tok";; 2) s_cls="$s_cls $tok";; 3) s_new="$s_new $tok";; esac
+            [ "$in_brace" = "0" ] && slot=$((slot + 1))
+          done
+          if [ "$slot" -eq 4 ] && [ -n "$s_src" ] && [ -n "$s_tgt" ] && [ -n "$s_cls" ] && [ -n "$s_new" ]; then
+            for a in $s_src; do for b in $s_tgt; do for c in $s_cls; do for nt in $s_new; do
+              printf 'type_transition %s %s %s %s\n' "$a" "$b" "$c" "$nt" >> "$out_tmp"
+            done; done; done; done
+          fi ;;
+      esac
+      set +f
+    done < "$d/sepolicy.rule"
+  done
+  set +f
+  if command -v awk >/dev/null 2>&1; then
+    awk '!seen[$0]++' "$out_tmp" > "$out" && rm -f "$out_tmp" || mv -f "$out_tmp" "$out"
+  else
+    mv -f "$out_tmp" "$out"
+  fi
+}
+
+find_xp_mod_dirs() {
+  for _xd in "$MODROOT"/*; do
+    [ -d "$_xd" ] || continue
+    _xid=$(basename "$_xd")
+    case "$_xid" in .*|rezygisk|zygisksu) continue ;; esac
+    [ -f "$_xd/disable" ] && continue
+    if [ -f "$_xd/bin/dex2oat32" ] || [ -f "$_xd/bin/dex2oat64" ]; then
+      printf '%s\n' "$_xd"
+    fi
+  done
+}
+
+apply_sepolicy_if_needed() {
+  RULES_FILE="$PAYLOAD/extra.rules"
+  HASH_FILE="$PAYLOAD/.rules_hash"
+  flatten_sepolicy "$RULES_FILE"
+  KO_HASH=$(md5sum "$PAYLOAD/ko/rz_sepolicy.ko" 2>/dev/null | awk '{print $1}')
+  RULES_HASH=$(md5sum "$RULES_FILE" 2>/dev/null | awk '{print $1}')
+  CUR_HASH="${KO_HASH}_${RULES_HASH}"
+  OLD_HASH=$(cat "$HASH_FILE" 2>/dev/null || echo "")
+  ZF_OK=$(check_zygisk_file_type)
+
+  if [ "$ZF_OK" != "1" ] || [ "$CUR_HASH" != "$OLD_HASH" ]; then
+    [ -f "$PAYLOAD/ko/rz_sepolicy.ko" ] || { echo "ERR: 缺少 rz_sepolicy.ko"; return 1; }
+    if lsmod 2>/dev/null | grep -q '^rz_sepolicy '; then
+      rmmod rz_sepolicy 2>/dev/null || true
+    fi
+    if ! insmod "$PAYLOAD/ko/rz_sepolicy.ko" "rules_file=$RULES_FILE" 2>&1; then
+      echo "ERR: insmod rz_sepolicy.ko 失败"; return 2
+    fi
+    _st_zf=$(check_context_state 'u:object_r:zygisk_file:s0')
+    _st_rc=$(check_context_state 'u:r:rs_core:s0')
+    if [ "$_st_zf" = "invalid" ] || [ "$_st_rc" = "invalid" ]; then
+      echo "ERR: .ko 加载后策略未生效 (zf=$_st_zf rc=$_st_rc)"; return 3
+    fi
+    rmmod rz_sepolicy 2>/dev/null || true
+    printf '%s' "$CUR_HASH" > "$HASH_FILE"
+  fi
+  if [ "$(check_context_state "u:object_r:xposed_file:s0")" = "ok" ]; then
+    for _xd in "$MODROOT"/*; do
+      [ -d "$_xd" ] || continue
+      _xid=$(basename "$_xd")
+      case "$_xid" in .*|rezygisk|zygisksu) continue ;; esac
+      [ -f "$_xd/disable" ] && continue
+      if [ -f "$_xd/manager.apk" ] && { [ -f "$_xd/bin/dex2oat32" ] || [ -f "$_xd/bin/dex2oat64" ] || [ -f "$_xd/daemon.apk" ]; }; then
+        chcon u:object_r:xposed_file:s0 "$_xd/manager.apk" 2>/dev/null || true
+      fi
+    done
+  fi
+  return 0
+}
+
+label_module_sysfile() {
+  f="$1"; rel="$2"
+  case "$rel" in
+    *.so)
+      chmod 0644 "$f" 2>/dev/null || true
+      chcon u:object_r:system_lib_file:s0 "$f" 2>/dev/null || true ;;
+    */bin/*|*/xbin/*|*.sh)
+      chmod 0755 "$f" 2>/dev/null || true
+      chcon u:object_r:system_file:s0 "$f" 2>/dev/null || true ;;
+    *)
+      if [ -x "$f" ]; then chmod 0755 "$f" 2>/dev/null || true
+      else chmod 0644 "$f" 2>/dev/null || true; fi
+      chcon u:object_r:system_file:s0 "$f" 2>/dev/null || true ;;
+  esac
+}
+
+emit_vfs_remove_rule() {
+  _rp="$1"; _rk="$2"
+  while :; do
+    case "$_rp" in
+      /) break ;;
+      */) _rp="${_rp%/}" ;;
+      *) break ;;
+    esac
+  done
+  case "$_rp" in ""|/) return 0 ;; esac
+  printf '%s\t-\t%s\n' "$_rp" "$_rk" >> "$VFS_RULES"
+  case "$_rp" in
+    /system/product/*|/system/vendor/*|/system/system_ext/*|/system/odm/*)
+      printf '/%s\t-\t%s\n' "${_rp#/system/}" "$_rk" >> "$VFS_RULES" ;;
+    /product/*|/vendor/*|/system_ext/*|/odm/*)
+      printf '/system%s\t-\t%s\n' "$_rp" "$_rk" >> "$VFS_RULES" ;;
+  esac
+}
+
+emit_module_remove_rules() {
+  _md="$1"
+  if [ -f "$_md/.rs_remove" ]; then
+    while IFS= read -r _rp || [ -n "$_rp" ]; do
+      [ -n "$_rp" ] || continue
+      [ -d "$_rp" ] && emit_vfs_remove_rule "$_rp" "remove_dir" || emit_vfs_remove_rule "$_rp" "remove"
+    done < "$_md/.rs_remove"
+  fi
+  if [ -f "$_md/.rs_replace" ]; then
+    while IFS= read -r _rp || [ -n "$_rp" ]; do
+      [ -n "$_rp" ] || continue
+      _has_file=0
+      if [ -d "$_md$_rp" ]; then
+        _chk=$(find "$_md$_rp" \( -type f -o -type l \) ! -name '.replace' 2>/dev/null | head -n 1)
+        [ -n "$_chk" ] && _has_file=1
+      fi
+      [ "$_has_file" = "1" ] && emit_vfs_remove_rule "$_rp" "replace_dir" || emit_vfs_remove_rule "$_rp" "remove_dir"
+    done < "$_md/.rs_replace"
+  fi
+  for _part in system vendor product system_ext odm; do
+    [ -d "$_md/$_part" ] || continue
+    find "$_md/$_part" -type f -name '.replace' 2>/dev/null | while IFS= read -r _rf; do
+      _rdir=$(dirname "$_rf")
+      _rel="${_rdir#$_md}"
+      _chk=$(find "$_rdir" \( -type f -o -type l \) ! -name '.replace' 2>/dev/null | head -n 1)
+      [ -n "$_chk" ] && emit_vfs_remove_rule "$_rel" "replace_dir" || emit_vfs_remove_rule "$_rel" "remove_dir"
+    done
+  done
+}
+
+emit_vfs_file_rule() {
+  _f="$1"; _rel="$2"
+  [ "$(basename "$_f")" = ".replace" ] && return 0
+  label_module_sysfile "$_f" "$_rel"
+  printf '%s\t%s\n' "$_rel" "$_f" >> "$VFS_RULES"
+  case "$_rel" in
+    /system/product/*|/system/vendor/*|/system/system_ext/*|/system/odm/*)
+      printf '/%s\t%s\n' "${_rel#/system/}" "$_f" >> "$VFS_RULES" ;;
+    /product/*|/vendor/*|/system_ext/*|/odm/*)
+      printf '/system%s\t%s\n' "$_rel" "$_f" >> "$VFS_RULES" ;;
+  esac
+}
+
+cleanup_overlay() {
+  if [ -f "$OVL_LIST" ]; then
+    awk '{a[NR]=$0} END{for(i=NR;i>=1;i--) if(a[i]!="") print a[i]}' "$OVL_LIST" | while IFS= read -r mp; do
+      umount -l "$mp" 2>/dev/null || true
+    done
+    rm -f "$OVL_LIST"
+  fi
+}
+
+label_overlay_dir() {
+  _odir="$1"
+  find "$_odir" -type d 2>/dev/null | while IFS= read -r _sd; do
+    [ -n "$_sd" ] || continue
+    chmod 0755 "$_sd" 2>/dev/null || true
+    chcon u:object_r:system_file:s0 "$_sd" 2>/dev/null || true
+  done
+  find "$_odir" -type f 2>/dev/null | while IFS= read -r _f; do
+    [ -n "$_f" ] && label_module_sysfile "$_f" "${_f#$_d2}"
+  done
+}
+
+mount_overlay_subdir() {
+  _part="$1"; _sname="$2"
+  _raw="/$_part/$_sname"
+  [ -d "$_raw" ] || return 1
+  _target=$(readlink -f "$_raw" 2>/dev/null || printf '%s' "$_raw")
+  [ -d "$_target" ] || return 1
+  grep -qxF "$_target" "$OVL_LIST" 2>/dev/null && return 0
+
+  _ldirs=""
+  for _d2 in "$MODROOT"/*; do
+    [ -d "$_d2" ] || continue
+    _id2=$(basename "$_d2")
+    case "$_id2" in .*|rezygisk|zygisksu) continue ;; esac
+    [ -f "$_d2/disable" ] && continue
+    for _cand in "$_d2/$_part/$_sname" "$_d2/system/$_part/$_sname"; do
+      [ "$_part" = "system" ] && [ "$_cand" = "$_d2/system/$_part/$_sname" ] && continue
+      [ -d "$_cand" ] || continue
+      label_overlay_dir "$_cand"
+      _ldirs="${_ldirs:+$_ldirs:}$_cand"
+    done
+  done
+  [ -n "$_ldirs" ] || return 1
+  if mount -t overlay overlay -o "lowerdir=${_ldirs}:${_target}" "$_target" 2>/dev/null; then
+    printf '%s\n' "$_target" >> "$OVL_LIST"
+    return 0
+  fi
+  return 1
+}
+
+apply_overlay_all() {
+  cleanup_overlay
+  : > "$OVL_LIST"
+  for part in system vendor product system_ext odm; do
+    for d in "$MODROOT"/*; do
+      [ -d "$d" ] || continue
+      id=$(basename "$d")
+      case "$id" in .*|rezygisk|zygisksu) continue ;; esac
+      [ -f "$d/disable" ] && continue
+      [ -d "$d/$part" ] || continue
+      for sub in "$d/$part"/*; do
+        [ -d "$sub" ] || continue
+        _sn=$(basename "$sub")
+        if [ "$part" = "system" ]; then
+          case "$_sn" in
+            vendor|product|system_ext|odm)
+              for sub2 in "$sub"/*; do
+                [ -d "$sub2" ] || continue
+                mount_overlay_subdir "$_sn" "$(basename "$sub2")" || true
+              done
+              continue ;;
+          esac
+        fi
+        mount_overlay_subdir "$part" "$_sn" || true
+      done
+    done
+  done
+}
+
+build_vfs_rules_only() {
+  for d in "$MODROOT"/*; do
+    [ -d "$d" ] || continue
+    id=$(basename "$d")
+    case "$id" in .*|rezygisk|zygisksu) continue ;; esac
+    [ -f "$d/disable" ] && continue
+    emit_module_remove_rules "$d"
+    for part in system vendor product system_ext odm; do
+      root="$d/$part"
+      [ -d "$root" ] || continue
+      find "$root" -type f 2>/dev/null | while IFS= read -r f; do
+        [ -n "$f" ] && emit_vfs_file_rule "$f" "${f#$d}"
+      done
+    done
+  done
+}
+
+handle_both_subdir() {
+  _bp="$1"; _bs="$2"
+  _bkey="$_bp/$_bs"
+  grep -qxF "$_bkey" "$_handled_file" 2>/dev/null && return 0
+  printf '%s\n' "$_bkey" >> "$_handled_file"
+
+  _has_new=0
+  for d2 in "$MODROOT"/*; do
+    [ -d "$d2" ] || continue
+    id2=$(basename "$d2")
+    case "$id2" in .*|rezygisk|zygisksu) continue ;; esac
+    [ -f "$d2/disable" ] && continue
+    for _cdir in "$d2/$_bp/$_bs" "$d2/system/$_bp/$_bs"; do
+      [ "$_bp" = "system" ] && [ "$_cdir" = "$d2/system/$_bp/$_bs" ] && continue
+      [ -d "$_cdir" ] || continue
+      while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        [ "$f" = "$_cdir" ] && continue
+        rel="${f#$d2}"
+        if [ ! -e "$rel" ] && [ ! -L "$rel" ]; then
+          _has_new=1
+          break
+        fi
+      done <<FLIST
+$(find "$_cdir" \( -type f -o -type l -o -type d \) 2>/dev/null)
+FLIST
+      [ "$_has_new" = "1" ] && break
+    done
+    [ "$_has_new" = "1" ] && break
+  done
+
+  if [ "$_has_new" = "1" ] && mount_overlay_subdir "$_bp" "$_bs"; then
+    :
+  else
+    for d2 in "$MODROOT"/*; do
+      [ -d "$d2" ] || continue
+      id2=$(basename "$d2")
+      case "$id2" in .*|rezygisk|zygisksu) continue ;; esac
+      [ -f "$d2/disable" ] && continue
+      for _cdir in "$d2/$_bp/$_bs" "$d2/system/$_bp/$_bs"; do
+        [ "$_bp" = "system" ] && [ "$_cdir" = "$d2/system/$_bp/$_bs" ] && continue
+        [ -d "$_cdir" ] || continue
+        find "$_cdir" -type f 2>/dev/null | while IFS= read -r f; do
+          [ -n "$f" ] && emit_vfs_file_rule "$f" "${f#$d2}"
+        done
+      done
+    done
+  fi
+}
+
+apply_both_mounts() {
+  # VFS+OFS: 含新增文件/链接/目录的子目录挂 OverlayFS，其余已有文件走无痕 rs_vfs
+  cleanup_overlay
+  : > "$OVL_LIST"
+  _handled_file="$PAYLOAD/.ovl_seen"
+  : > "$_handled_file"
+  for part in system vendor product system_ext odm; do
+    for d in "$MODROOT"/*; do
+      [ -d "$d" ] || continue
+      id=$(basename "$d")
+      case "$id" in .*|rezygisk|zygisksu) continue ;; esac
+      [ -f "$d/disable" ] && continue
+      [ "$part" = "system" ] && emit_module_remove_rules "$d"
+      [ -d "$d/$part" ] || continue
+      for item in "$d/$part"/*; do
+        [ -e "$item" ] || [ -L "$item" ] || continue
+        if [ -f "$item" ]; then
+          emit_vfs_file_rule "$item" "${item#$d}"
+          continue
+        fi
+        [ -d "$item" ] || continue
+        sname=$(basename "$item")
+        if [ "$part" = "system" ]; then
+          case "$sname" in
+            vendor|product|system_ext|odm)
+              for sub2 in "$item"/*; do
+                [ -e "$sub2" ] || [ -L "$sub2" ] || continue
+                if [ -f "$sub2" ]; then
+                  emit_vfs_file_rule "$sub2" "${sub2#$d}"
+                elif [ -d "$sub2" ]; then
+                  handle_both_subdir "$sname" "$(basename "$sub2")"
+                fi
+              done
+              continue ;;
+          esac
+        fi
+        handle_both_subdir "$part" "$sname"
+      done
+    done
+  done
+  rm -f "$_handled_file"
+}
+
+sanitize_uids_csv() {
+  printf '%s' "${1:-}" | tr ', \t\r\n' '\n\n\n\n\n' | awk '/^[0-9]+$/ && $1 > 0 && $1 <= 2147483647 && !seen[$1]++ { if (c++) printf ","; printf "%s", $1 }'
+}
+
+write_su_allow_file() {
+  _csv=$(sanitize_uids_csv "${1:-}")
+  mkdir -p "$SU_STATE"
+  chown 0:0 "$SU_STATE" 2>/dev/null || true
+  chmod 0700 "$SU_STATE" 2>/dev/null || true
+  _tmp="$SU_ALLOW_FILE.rs_new"
+  if [ -n "$_csv" ]; then
+    printf '%s\n' "$_csv" | tr ',' '\n' > "$_tmp"
+  else
+    : > "$_tmp"
+  fi
+  chown 0:0 "$_tmp" 2>/dev/null || true
+  chmod 0600 "$_tmp" 2>/dev/null || true
+  mv -f "$_tmp" "$SU_ALLOW_FILE"
+  printf '%s' "$_csv"
+}
+
+read_su_allow_csv() {
+  [ -f "$SU_ALLOW_FILE" ] || return 0
+  awk '/^[0-9]+$/ && $1 > 0 && $1 <= 2147483647 && !seen[$1]++ { if (c++) printf ","; printf "%s", $1 }' "$SU_ALLOW_FILE" 2>/dev/null
+}
+
+get_su_daemon_pid() {
+  [ -f "$SU_PID_FILE" ] || return 0
+  _p=$(cat "$SU_PID_FILE" 2>/dev/null | tr -d ' \r\n')
+  [ -n "$_p" ] && [ -r "/proc/$_p/cmdline" ] && tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null | grep -q 'rs_sud' && printf '%s' "$_p"
+}
+
+read_hide_uids_csv() {
+  _self=$(cat "$SELF_UID_FILE" 2>/dev/null | tr -cd '0-9')
+  _allow=$(read_su_allow_csv)
+  sanitize_uids_csv "${_allow}${_allow:+,}${_self}"
+}
+
+sync_hide_uids_kernel() {
+  _hcsv=$(read_hide_uids_csv)
+  [ -d /sys/module/rs_vfs/parameters ] || return 0
+  run_in_core /system/bin/sh -c '
+    [ -e /sys/module/rs_vfs/parameters/hide_uids ] || exit 0
+    printf "%s\n" "$1" > /sys/module/rs_vfs/parameters/hide_uids 2>/dev/null || true
+  ' _ "$_hcsv" || true
+}
+
+su_write_kernel_params() {
+  _tgt="$1"
+  _csv="$2"
+  _hcsv=$(read_hide_uids_csv)
+  run_in_core /system/bin/sh -c '
+    [ -d /sys/module/rs_vfs/parameters ] || exit 1
+    printf "%s\n" "$1" > /sys/module/rs_vfs/parameters/su_target || exit 1
+    printf "%s\n" "$2" > /sys/module/rs_vfs/parameters/su_uids || exit 1
+    [ -e /sys/module/rs_vfs/parameters/hide_uids ] && printf "%s\n" "$3" > /sys/module/rs_vfs/parameters/hide_uids 2>/dev/null || true
+  ' _ "$_tgt" "$_csv" "$_hcsv"
+}
+
+su_cleanup_runtime() {
+  if [ -d /sys/module/rs_vfs/parameters ]; then
+    _hcsv=$(read_hide_uids_csv)
+    run_in_core /system/bin/sh -c '
+      printf "\n" > /sys/module/rs_vfs/parameters/su_uids 2>/dev/null || true
+      printf "\n" > /sys/module/rs_vfs/parameters/su_target 2>/dev/null || true
+      [ -e /sys/module/rs_vfs/parameters/hide_uids ] && printf "%s\n" "$1" > /sys/module/rs_vfs/parameters/hide_uids 2>/dev/null || true
+    ' _ "$_hcsv" || true
+  fi
+  _dpid=$(get_su_daemon_pid)
+  [ -n "$_dpid" ] && kill -TERM "$_dpid" 2>/dev/null || true
+  sleep 0.15
+  for _p in $(find_procs_by_exe rs_sud); do
+    kill -KILL "$_p" 2>/dev/null || true
+  done
+  rm -f "$SU_PID_FILE" "$SU_STATE/rs_sud.md5"
+  _dname=$(cat "$SU_DIR_FILE" 2>/dev/null | tr -cd 'A-Za-z0-9')
+  [ -n "$_dname" ] && rm -rf "/data/$_dname"
+}
+
+su_ensure_runtime() {
+  _se_mode="${1:-bl_fast}"
+  _csv=$(read_su_allow_csv)
+  if [ -z "$_csv" ]; then
+    su_cleanup_runtime
+    return 0
+  fi
+  [ -x "$PAYLOAD/bin/rs_su" ] && [ -x "$PAYLOAD/bin/rs_sud" ] || { echo "ERR: 缺少 rs_su / rs_sud 二进制"; return 4; }
+
+  apply_sepolicy_if_needed || return $?
+
+  mkdir -p "$SU_STATE"
+  chown 0:0 "$SU_STATE" 2>/dev/null || true
+  chmod 0700 "$SU_STATE" 2>/dev/null || true
+
+  _dname=$(cat "$SU_DIR_FILE" 2>/dev/null | tr -cd 'A-Za-z0-9')
+  if [ "${#_dname}" -lt 8 ]; then
+    _dname=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \r\n')
+    [ "${#_dname}" -ge 8 ] || _dname="a7c3e91f5b2d8046"
+    printf '%s' "$_dname" > "$SU_DIR_FILE"
+    chmod 0600 "$SU_DIR_FILE" 2>/dev/null || true
+  fi
+  _sname=$(cat "$SU_SOCK_FILE" 2>/dev/null | tr -cd 'A-Za-z0-9')
+  if [ "${#_sname}" -lt 8 ]; then
+    _sname=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \r\n')
+    [ "${#_sname}" -ge 8 ] || _sname="9f4b2a7e1c8d3065"
+    printf '%s' "$_sname" > "$SU_SOCK_FILE"
+    chmod 0600 "$SU_SOCK_FILE" 2>/dev/null || true
+  fi
+
+  _cdir="/data/$_dname"
+  _cpath="$_cdir/su"
+  mkdir -p "$_cdir" || return 5
+  chown 0:0 "$_cdir" 2>/dev/null || true
+  chmod 0711 "$_cdir" 2>/dev/null || true
+  chcon u:object_r:system_file:s0 "$_cdir" 2>/dev/null || true
+
+  if ! "$PAYLOAD/bin/rs_sud" --patch-client "$PAYLOAD/bin/rs_su" "$_cpath" "$_sname" 2>&1; then
+    echo "ERR: patch rs_su 失败"
+    return 6
+  fi
+  chown 0:0 "$_cpath" 2>/dev/null || true
+  chmod 0755 "$_cpath" 2>/dev/null || true
+  chcon u:object_r:system_file:s0 "$_cpath" 2>/dev/null || true
+
+  _sud_hash=$(md5sum "$PAYLOAD/bin/rs_sud" 2>/dev/null | awk '{print $1}')
+  _old_sud_hash=$(cat "$SU_STATE/rs_sud.md5" 2>/dev/null || echo "")
+  _dpid=$(get_su_daemon_pid)
+  if [ -n "$_dpid" ]; then
+    _dexe=$(readlink "/proc/$_dpid/exe" 2>/dev/null || echo "")
+    case "$_dexe" in
+      *" (deleted)") _dpid="" ;;
+    esac
+    if [ -n "$_dpid" ] && [ -n "$_sud_hash" ] && [ "$_sud_hash" != "$_old_sud_hash" ]; then
+      _dpid=""
+    fi
+  fi
+  if [ -z "$_dpid" ]; then
+    for _oldp in $(find_procs_by_exe rs_sud 1); do
+      kill -TERM "$_oldp" 2>/dev/null || true
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$_oldp" 2>/dev/null || break
+        sleep 0.05
+      done
+    done
+    rm -f "$SU_PID_FILE"
+    setsid sh -c 'if [ -x /system/bin/runcon ] && printf %s u:r:rs_core:s0 >/sys/fs/selinux/context 2>/dev/null; then exec /system/bin/runcon u:r:rs_core:s0 "$1" --sock "$2" --allow "$3" --pidfile "$4"; else exec "$1" --sock "$2" --allow "$3" --pidfile "$4"; fi' _ \
+      "$PAYLOAD/bin/rs_sud" "$_sname" "$SU_ALLOW_FILE" "$SU_PID_FILE" </dev/null >"$SU_LOG" 2>&1 &
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      _dpid=$(get_su_daemon_pid)
+      [ -n "$_dpid" ] && break
+      sleep 0.1
+    done
+    [ -n "$_dpid" ] || { echo "ERR: rs_sud 启动失败"; cat "$SU_LOG" 2>/dev/null; return 7; }
+    [ -n "$_sud_hash" ] && { printf '%s' "$_sud_hash" > "$SU_STATE/rs_sud.md5"; chmod 0600 "$SU_STATE/rs_sud.md5" 2>/dev/null || true; }
+  fi
+
+  if ! lsmod 2>/dev/null | grep -q '^rs_vfs '; then
+    [ -f "$PAYLOAD/ko/rs_vfs.ko" ] || { echo "ERR: 缺少 rs_vfs.ko"; return 8; }
+    [ -f "$PAYLOAD/extra.rules" ] || flatten_sepolicy "$PAYLOAD/extra.rules"
+    [ -f "$VFS_RULES" ] || : > "$VFS_RULES"
+    _hcsv=$(read_hide_uids_csv)
+    insmod "$PAYLOAD/ko/rs_vfs.ko" "rules_file=$VFS_RULES" "hide_se=1" "hide_zw=1" "se_mode=$_se_mode" "hide_file=$PAYLOAD/extra.rules" "su_target=$_cpath" "su_uids=$_csv" "hide_uids=$_hcsv" 2>&1 || {
+      echo "ERR: insmod rs_vfs.ko 失败"; return 9;
+    }
+    dmesg 2>/dev/null | grep 'rs_vfs: active!' | tail -n 1 > "$VFS_STATE_FILE" 2>/dev/null || true
+  fi
+  su_write_kernel_params "$_cpath" "$_csv" || {
+    echo "ERR: 写入内核 su_target/su_uids 失败"
+    return 10
+  }
+  return 0
+}
+
+cleanup_vector_dex2oat() {
+  if [ -f "$D2O_DIR_FILE" ]; then
+    _dd=$(cat "$D2O_DIR_FILE" 2>/dev/null | tr -cd 'A-Za-z0-9')
+    [ -n "$_dd" ] && rm -rf "/data/$_dd"
+    rm -f "$D2O_DIR_FILE"
+  fi
+}
+
+stage_xp_dex2oat() {
+  _vbin="$1/bin"
+  [ -n "${1:-}" ] && [ -d "$_vbin" ] || return 1
+  mkdir -p "$SU_STATE"
+  chown 0:0 "$SU_STATE" 2>/dev/null || true
+  chmod 0700 "$SU_STATE" 2>/dev/null || true
+
+  _dd=$(cat "$D2O_DIR_FILE" 2>/dev/null | tr -cd 'A-Za-z0-9')
+  if [ "${#_dd}" -lt 8 ]; then
+    _dd=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \r\n')
+    [ "${#_dd}" -ge 8 ] || _dd="d2c7e1a94b8f3056"
+    printf '%s' "$_dd" > "$D2O_DIR_FILE"
+    chmod 0600 "$D2O_DIR_FILE" 2>/dev/null || true
+  fi
+  _ddir="/data/$_dd"
+  mkdir -p "$_ddir" || return 1
+  chown 0:0 "$_ddir" 2>/dev/null || true
+  chmod 0711 "$_ddir" 2>/dev/null || true
+  chcon u:object_r:system_file:s0 "$_ddir" 2>/dev/null || true
+
+  _emitted=0
+  for _bn in dex2oat32 dex2oat64; do
+    _src="$_vbin/$_bn"
+    _dst="$_ddir/$_bn"
+    if [ -f "$_src" ]; then
+      if [ ! -f "$_dst" ] || ! cmp -s "$_src" "$_dst" 2>/dev/null; then
+        _tmp="${_dst}.rs_new"
+        rm -f "$_tmp"
+        cp -f "$_src" "$_tmp" || { rm -f "$_tmp"; continue; }
+        chown 0:2000 "$_tmp" 2>/dev/null || true
+        chmod 0755 "$_tmp" 2>/dev/null || true
+        chcon u:object_r:dex2oat_exec:s0 "$_tmp" 2>/dev/null || true
+        mv -f "$_tmp" "$_dst" || { rm -f "$_tmp"; continue; }
+      else
+        chown 0:2000 "$_dst" 2>/dev/null || true
+        chmod 0755 "$_dst" 2>/dev/null || true
+        chcon u:object_r:dex2oat_exec:s0 "$_dst" 2>/dev/null || true
+      fi
+      printf '/apex/com.android.art/bin/%s\t%s\texec\n' "$_bn" "$_dst" >> "$VFS_RULES"
+      _emitted=1
+    else
+      rm -f "$_dst"
+    fi
+  done
+  [ "$_emitted" = "1" ] && return 0 || return 1
+}
+
+apply_vfs_if_needed() {
+  vmode="${1:-vfs}"       # vfs | overlay | both
+  semode="${2:-bl_fast}"  # bl_fast | kprobe
+  xphide="${3:-1}"        # 0 | 1
+  VFS_LOADED=$(lsmod 2>/dev/null | grep -q '^rs_vfs ' && echo 1 || echo 0)
+
+  : > "$VFS_RULES"
+  case "$vmode" in
+    overlay)
+      apply_overlay_all
+      ;;
+    both)
+      apply_both_mounts
+      ;;
+    *)
+      cleanup_overlay
+      build_vfs_rules_only
+      ;;
+  esac
+
+  _d2o_need_clean=0
+  _xp_dir=$(find_xp_mod_dirs | head -n 1)
+  if [ "$xphide" = "1" ] && [ -n "$_xp_dir" ]; then
+    stage_xp_dex2oat "$_xp_dir" || true
+  else
+    _d2o_need_clean=1
+  fi
+
+  [ -f "$PAYLOAD/extra.rules" ] || flatten_sepolicy "$PAYLOAD/extra.rules"
+  VKO_H=$(md5sum "$PAYLOAD/ko/rs_vfs.ko" 2>/dev/null | awk '{print $1}')
+  VRU_H=$(md5sum "$VFS_RULES" 2>/dev/null | awk '{print $1}')
+  ERU_H=$(md5sum "$PAYLOAD/extra.rules" 2>/dev/null | awk '{print $1}')
+  CUR_VH="${VKO_H}_${VRU_H}_${ERU_H}_${semode}"
+  OLD_VH=$(cat "$VFS_HASH_FILE" 2>/dev/null || echo "")
+
+  if [ "$VFS_LOADED" != "1" ] || [ "$CUR_VH" != "$OLD_VH" ]; then
+    [ "$VFS_LOADED" = "1" ] && rmmod rs_vfs 2>/dev/null || true
+    [ -f "$PAYLOAD/ko/rs_vfs.ko" ] || { echo "ERR: 缺少 rs_vfs.ko"; return 4; }
+    _pre_su_csv=$(read_su_allow_csv)
+    _pre_su_d=$(cat "$SU_DIR_FILE" 2>/dev/null | tr -cd 'A-Za-z0-9')
+    _pre_hcsv=$(read_hide_uids_csv)
+    if [ -n "$_pre_su_csv" ] && [ -n "$_pre_su_d" ] && [ -x "/data/$_pre_su_d/su" ]; then
+      insmod "$PAYLOAD/ko/rs_vfs.ko" "rules_file=$VFS_RULES" "hide_se=1" "hide_zw=1" "se_mode=$semode" "hide_file=$PAYLOAD/extra.rules" "su_target=/data/$_pre_su_d/su" "su_uids=$_pre_su_csv" "hide_uids=$_pre_hcsv" 2>&1 || {
+        echo "ERR: insmod rs_vfs.ko 失败"; return 5;
+      }
+    else
+      insmod "$PAYLOAD/ko/rs_vfs.ko" "rules_file=$VFS_RULES" "hide_se=1" "hide_zw=1" "se_mode=$semode" "hide_file=$PAYLOAD/extra.rules" "hide_uids=$_pre_hcsv" 2>&1 || {
+        echo "ERR: insmod rs_vfs.ko 失败"; return 5;
+      }
+    fi
+    dmesg 2>/dev/null | grep 'rs_vfs: active!' | tail -n 1 > "$VFS_STATE_FILE" 2>/dev/null || true
+    printf '%s' "$CUR_VH" > "$VFS_HASH_FILE"
+  fi
+
+  [ "${_d2o_need_clean:-0}" = "1" ] && cleanup_vector_dex2oat
+
+  printf '%s' "$vmode" > "$PAYLOAD/.vfs_mode" 2>/dev/null || true
+  if ! su_ensure_runtime "$semode"; then
+    echo "WARN: su_ensure_runtime 失败 (rc=$?)" >&2
+  fi
+  sync_hide_uids_kernel
+  return 0
+}
+
+stop_existing_nya() {
+  if [ -x "$MODDIR/bin/zygiskd64" ]; then
+    run_in_core "$MODDIR/bin/zygiskd64" stage soft-reboot >/dev/null 2>&1 || true
+  fi
+  for p in $(pidof zygisk-ptrace64 2>/dev/null); do
+    kill -TERM "$p" 2>/dev/null || true
+  done
+  sleep 0.3
+  for p in $(find_procs_by_exe zygiskd64); do
+    kill -TERM "$p" 2>/dev/null || true
+  done
+}
+
+case "$CMD" in
+  status)
+    echo "UID=$(id -u 2>/dev/null)"
+    echo "CTX=$(cat /proc/self/attr/current 2>/dev/null)"
+    echo "KERNEL=$(uname -r 2>/dev/null)"
+    echo "SELINUX=$(getenforce 2>/dev/null)"
+    echo "SE_STATUS=$(od -An -tu4 -N20 /sys/fs/selinux/status 2>/dev/null | awk '{$1=$1;print}')"
+    echo "ZF_TYPE_OK=$(check_zygisk_file_type)"
+    echo "RS_CORE_OK=$(check_rs_core_domain)"
+    TRACER=$(get_tracer); BRIDGE=$(get_pid1_bridge)
+    echo "TRACER_PID=$TRACER"
+    echo "PID1_BRIDGE=$BRIDGE"
+
+    set -- $(get_nya_pids)
+    MPID="${1:-}"; DPID="${2:-}"
+    echo "MON_PID=$MPID"
+    echo "D64_PID=$DPID"
+    CORE_DOM=""
+    [ -n "$MPID" ] && CORE_DOM=$(cat "/proc/$MPID/attr/current" 2>/dev/null | tr -d '\0\n')
+    echo "CORE_DOMAIN=$CORE_DOM"
+
+    RUN_MODE="Stopped"
+    if [ -n "$MPID" ]; then
+      if [ "$BRIDGE" -gt 0 ] 2>/dev/null; then RUN_MODE="Agent"
+      elif [ -n "$TRACER" ] && [ "$TRACER" -gt 0 ] 2>/dev/null; then RUN_MODE="Ptrace"
+      else RUN_MODE="Starting"; fi
+    fi
+    echo "RUN_MODE=$RUN_MODE"
+
+    CFG_MODE="agent"
+    [ -f "$WORKDIR/config.prop" ] && grep -q '^init_agent=0' "$WORKDIR/config.prop" 2>/dev/null && CFG_MODE="ptrace"
+    echo "CFG_MODE=$CFG_MODE"
+
+    Z64=$(pidof zygote64 2>/dev/null | awk '{print $1}')
+    Z64_INJ=0
+    [ -n "$Z64" ] && grep -qE 'libzygisk\.so|\.nz/lib64' "/proc/$Z64/maps" 2>/dev/null && Z64_INJ=1
+    echo "Z64_PID=$Z64"
+    echo "Z64_INJ=$Z64_INJ"
+    CORE_VER=$(clean_val "$(grep '^version=' "$MODDIR/module.prop" 2>/dev/null | head -n1 | cut -d= -f2-)")
+    [ -z "$CORE_VER" ] && CORE_VER=$(clean_val "$(grep '^version=' "$PAYLOAD/nyazygisk/module.prop" 2>/dev/null | head -n1 | cut -d= -f2-)")
+    echo "CORE_VER=$CORE_VER"
+
+    _vfs_ld=0; lsmod 2>/dev/null | grep -q '^rs_vfs ' && _vfs_ld=1
+    _ovl_c=0; [ -s "$OVL_LIST" ] && _ovl_c=$(wc -l < "$OVL_LIST" 2>/dev/null | tr -d ' ')
+    [ -z "$_ovl_c" ] && _ovl_c=0
+    _open_c=0
+    if [ "$_vfs_ld" = "1" ] && [ -f "$VFS_RULES" ]; then
+      _vc=$(wc -l < "$VFS_RULES" 2>/dev/null | tr -d ' '); [ -z "$_vc" ] && _vc=0
+      _ec=$(awk -F'\t' '$3=="exec"{c++} END{print c+0}' "$VFS_RULES" 2>/dev/null); [ -z "$_ec" ] && _ec=0
+      _open_c=$((_vc - _ec))
+    fi
+    _cfg_mnt=$(cat "$PAYLOAD/.vfs_mode" 2>/dev/null | tr -d ' \r\n')
+    _mnt_act="none"
+    if [ "$_vfs_ld" = "1" ] || [ "$_ovl_c" -gt 0 ]; then
+      case "$_cfg_mnt" in
+        both) _mnt_act="both" ;;
+        overlay) _mnt_act="overlay" ;;
+        vfs) _mnt_act="vfs" ;;
+        *)
+          if [ "$_ovl_c" -gt 0 ] && [ "$_open_c" -gt 0 ]; then _mnt_act="both"
+          elif [ "$_ovl_c" -gt 0 ]; then _mnt_act="overlay"
+          elif [ "$_vfs_ld" = "1" ]; then _mnt_act="vfs"; fi
+          ;;
+      esac
+    fi
+    echo "MOUNT_ACTIVE=$_mnt_act"
+
+    _se_act="off"
+    if [ "$_vfs_ld" = "1" ]; then
+      LAST_VFS=$(dmesg 2>/dev/null | grep 'rs_vfs: active!' | tail -n 1)
+      [ -z "$LAST_VFS" ] && [ -f "$VFS_STATE_FILE" ] && LAST_VFS=$(cat "$VFS_STATE_FILE" 2>/dev/null)
+      if [ -n "$LAST_VFS" ]; then
+        _sm=$(printf '%s\n' "$LAST_VFS" | sed -n 's/.*mode=\([^ ]*\).*/\1/p')
+        case "$_sm" in
+          bl_fast) _se_act="bl_fast" ;;
+          kp_*) _se_act="kprobe" ;;
+          *) _se_act="off" ;;
+        esac
+      fi
+    fi
+    echo "SE_MODE_ACTIVE=$_se_act"
+
+    LOADED_CSV=""
+    [ "$Z64_INJ" = "1" ] && [ -f "$LOADED_STAMP" ] && LOADED_CSV=$(tr '\n' ',' < "$LOADED_STAMP" | sed 's/,$//')
+    echo "LOADED_MODS=$LOADED_CSV"
+    ;;
+
+  start)
+    WANT_MODE="${ARG2:-agent}"
+    VFS_MODE="${ARG3:-vfs}"
+    SE_MODE="${ARG4:-bl_fast}"
+    XP_HIDE="${ARG5:-1}"
+
+    apply_sepolicy_if_needed || exit $?
+    apply_vfs_if_needed "$VFS_MODE" "$SE_MODE" "$XP_HIDE" || exit $?
+
+    if [ ! -f "$PAYLOAD/nyazygisk/bin/zygiskd64" ] || \
+       [ ! -f "$PAYLOAD/nyazygisk/bin/zygisk-ptrace64" ] || \
+       [ ! -f "$PAYLOAD/nyazygisk/lib64/libzygisk.so" ]; then
+      echo "ERR: 缺少 NyaZygisk 核心载荷"; exit 4
+    fi
+
+    [ -d "$MODROOT/rezygisk" ] && touch "$MODROOT/rezygisk/disable" 2>/dev/null || true
+    stop_existing_nya
+
+    mkdir -p "$MODDIR/bin" "$MODDIR/lib64"
+    chown 0:0 "$MODDIR" "$MODDIR/bin" "$MODDIR/lib64" 2>/dev/null || true
+    chmod 0755 "$MODDIR" "$MODDIR/bin" "$MODDIR/lib64"
+
+    atomic_cp "$PAYLOAD/nyazygisk/bin/zygiskd64" "$MODDIR/bin/zygiskd64" 0755 ""
+    atomic_cp "$PAYLOAD/nyazygisk/bin/zygisk-ptrace64" "$MODDIR/bin/zygisk-ptrace64" 0755 ""
+    atomic_cp "$PAYLOAD/nyazygisk/lib64/libzygisk.so" "$MODDIR/lib64/libzygisk.so" 0644 u:object_r:system_lib_file:s0
+    [ -f "$PAYLOAD/nyazygisk/module.prop" ] && atomic_cp "$PAYLOAD/nyazygisk/module.prop" "$MODDIR/module.prop" 0644 ""
+
+    write_core_mode_config "$WANT_MODE"
+    sync_bridge_files "$WANT_MODE"
+    install_shims
+
+    cd "$MODDIR" || exit 5
+    setsid sh -c 'if [ -x /system/bin/runcon ] && printf %s u:r:rs_core:s0 >/sys/fs/selinux/context 2>/dev/null; then exec /system/bin/runcon u:r:rs_core:s0 "$1" stage post-fs-data; else exec "$1" stage post-fs-data; fi' _ "$MODDIR/bin/zygiskd64" </dev/null >"$MON_LOG" 2>&1 &
+
+    MPID=""; BRIDGE=0; TRACER=0
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+      MPID=$(find_procs_by_exe zygiskd64 1 | head -n 1)
+      BRIDGE=$(get_pid1_bridge)
+      TRACER=$(get_tracer)
+      if [ -n "$MPID" ] && { [ "$BRIDGE" -gt 0 ] 2>/dev/null || { [ -n "$TRACER" ] && [ "$TRACER" != "0" ]; }; }; then break; fi
+      sleep 0.2
+    done
+
+    if [ -z "$MPID" ] || { [ "$BRIDGE" -le 0 ] 2>/dev/null && { [ -z "$TRACER" ] || [ "$TRACER" = "0" ]; }; }; then
+      echo "ERR: NyaZygisk monitor 未就绪 (MPID=$MPID bridge=$BRIDGE tracer=$TRACER)"
+      cat "$MON_LOG" 2>/dev/null
+      exit 6
+    fi
+    echo "OK: NyaZygisk 已启动 (PID=$MPID)"
+    ;;
+
+  soft_reboot)
+    AUTO_SCRIPTS="1"; [ "$ARG2" = "0" ] && AUTO_SCRIPTS="0"
+    WANT_MODE="${ARG3:-agent}"
+    VFS_MODE="${ARG4:-vfs}"
+    SE_MODE="${ARG5:-bl_fast}"
+    XP_HIDE="${ARG6:-1}"
+
+    apply_sepolicy_if_needed || exit $?
+    apply_vfs_if_needed "$VFS_MODE" "$SE_MODE" "$XP_HIDE" || exit $?
+    [ -x "$MODDIR/bin/zygiskd64" ] || { echo "ERR: 请先启动核心"; exit 1; }
+    Z64=$(pidof zygote64 2>/dev/null | awk '{print $1}')
+    [ -n "$Z64" ] || { echo "ERR: 未找到 zygote64"; exit 2; }
+
+    install_shims
+    write_core_mode_config "$WANT_MODE"
+    sync_bridge_files "$WANT_MODE"
+
+    printf '#!/system/bin/sh\nPAYLOAD="%s"\nAUTO_SCRIPTS=%s\nXP_HIDE=%s\n' "$PAYLOAD" "$AUTO_SCRIPTS" "$XP_HIDE" > "$SOFT_REBOOT_SH"
+    cat >> "$SOFT_REBOOT_SH" <<'EOS'
+unset LD_PRELOAD LD_LIBRARY_PATH
+export PATH="$PAYLOAD/shims:/system/bin:/system/xbin:/vendor/bin:$PATH"
+MODROOT="/data/adb/modules"
+MODDIR="$MODROOT/zygisksu"
+LOADED_STAMP="$PAYLOAD/.loaded_mods"
+VFS_RULES="$PAYLOAD/vfs.rules"
+LOG="$PAYLOAD/last_inject.log"
+
+find_procs_by_exe() {
+  _name="$1"
+  _want_ppid="${2:-}"
+  _pids=$(ls -l /proc/[0-9]*/exe 2>/dev/null | awk -v n="$_name" -v self="$$" '
+    $(NF-1) == "->" || $(NF-2) == "->" {
+      tgt = ($(NF-1) == "->") ? $NF : $(NF-1)
+      if (tgt ~ ("/" n "$")) {
+        for (i = 1; i <= NF; i++) {
+          if ($i ~ /^\/proc\/[0-9]+\/exe$/) {
+            p = $i
+            sub(/^\/proc\//, "", p)
+            sub(/\/exe$/, "", p)
+            if (p != self) print p
+            break
+          }
+        }
+      }
+    }')
+  for _p in $_pids; do
+    if [ -n "$_want_ppid" ]; then
+      _pp=$(awk '/^PPid:/{print $2}' "/proc/$_p/status" 2>/dev/null)
+      [ "$_pp" = "$_want_ppid" ] || continue
+    fi
+    printf '%s\n' "$_p"
+  done
+}
+
+run_core() {
+  if [ -x /system/bin/runcon ] && printf '%s' 'u:r:rs_core:s0' >/sys/fs/selinux/context 2>/dev/null; then
+    /system/bin/runcon u:r:rs_core:s0 "$@"
+  else
+    "$@"
+  fi
+}
+
+run_ns() {
+  if [ -x /system/bin/nsenter ]; then
+    /system/bin/nsenter "$@"
+  elif [ -x "$PAYLOAD/bin/busybox" ]; then
+    "$PAYLOAD/bin/busybox" nsenter "$@"
+  fi
+}
+
+umount_dex2oat_ns() {
+  _tpid="$1"
+  [ -n "$_tpid" ] || return 0
+  run_ns -t "$_tpid" -m /system/bin/umount /apex/com.android.art/bin/dex2oat32 >/dev/null 2>&1 || true
+  run_ns -t "$_tpid" -m /system/bin/umount /apex/com.android.art/bin/dex2oat64 >/dev/null 2>&1 || true
+}
+
+: > "$LOG"
+OLD_Z64=$(pidof zygote64 2>/dev/null | awk '{print $1}')
+echo "[$(date)] soft_reboot OLD_Z64=$OLD_Z64 auto_scripts=$AUTO_SCRIPTS xp_hide=$XP_HIDE" >> "$LOG"
+sync
+
+run_core "$MODDIR/bin/zygiskd64" stage soft-reboot >> "$LOG" 2>&1 || true
+sleep 0.3
+for p in $(find_procs_by_exe zygiskd64); do
+  kill -TERM "$p" 2>/dev/null || true
+done
+sleep 0.2
+
+cd "$MODDIR" || exit 1
+setsid sh -c 'if [ -x /system/bin/runcon ] && printf %s u:r:rs_core:s0 >/sys/fs/selinux/context 2>/dev/null; then exec /system/bin/runcon u:r:rs_core:s0 "$1" stage post-fs-data; else exec "$1" stage post-fs-data; fi' _ "$MODDIR/bin/zygiskd64" </dev/null >"$PAYLOAD/stage.log" 2>&1 &
+
+MPID=""; BRIDGE=0; TRACER=0
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  MPID=$(find_procs_by_exe zygiskd64 1 | head -n 1)
+  BRIDGE=$(grep -c 'sys_bridge' /proc/1/maps 2>/dev/null || true); [ -z "$BRIDGE" ] && BRIDGE=0
+  TRACER=$(awk '/^TracerPid:/{print $2}' /proc/1/status 2>/dev/null)
+  if [ -n "$MPID" ] && { [ "$BRIDGE" -gt 0 ] 2>/dev/null || { [ -n "$TRACER" ] && [ "$TRACER" != "0" ]; }; }; then break; fi
+  sleep 0.2
+done
+
+MDOM=""
+[ -n "$MPID" ] && MDOM=$(cat "/proc/$MPID/attr/current" 2>/dev/null | tr -d '\0\n')
+echo "[$(date)] monitor MPID=$MPID dom=$MDOM bridge=$BRIDGE tracer=$TRACER" >> "$LOG"
+sync
+if [ -z "$MPID" ] || { [ "$BRIDGE" -le 0 ] 2>/dev/null && { [ -z "$TRACER" ] || [ "$TRACER" = "0" ]; }; }; then
+  echo "ERR: 重拉 NyaZygisk monitor 失败" >> "$LOG"; sync; exit 1
+fi
+
+: > "$LOADED_STAMP"
+for d in "$MODROOT"/*; do
+  [ -d "$d" ] || continue
+  id=$(basename "$d"); case "$id" in .*|rezygisk|zygisksu) continue ;; esac
+  [ -f "$d/disable" ] && continue
+  { [ -d "$d/zygisk" ] || [ -f "$d/zn_modules.txt" ]; } && printf '%s\n' "$id" >> "$LOADED_STAMP"
+done
+
+if [ "$AUTO_SCRIPTS" = "1" ]; then
+  for d in "$MODROOT"/*; do
+    [ -d "$d" ] || continue
+    id=$(basename "$d"); case "$id" in .*|rezygisk|zygisksu) continue ;; esac
+    [ -f "$d/disable" ] && continue
+    if [ -f "$d/post-fs-data.sh" ]; then
+      echo "[$(date)] post-fs-data.sh: $id" >> "$LOG"
+      (cd "$d" && MODDIR="$d" run_core /system/bin/sh "$d/post-fs-data.sh") >> "$PAYLOAD/svc_${id}.log" 2>&1 || true
+    fi
+  done
+  if [ -x "$PAYLOAD/shims/resetprop" ]; then
+    for d in "$MODROOT"/*; do
+      [ -d "$d" ] || continue
+      id=$(basename "$d"); case "$id" in .*|rezygisk|zygisksu) continue ;; esac
+      [ -f "$d/disable" ] && continue
+      if [ -f "$d/system.prop" ]; then
+        echo "[$(date)] system.prop: $id" >> "$LOG"
+        while IFS= read -r _pline || [ -n "$_pline" ]; do
+          _pline=$(printf '%s' "$_pline" | tr -d '\r' | sed 's/^[[:space:]]*//')
+          case "$_pline" in ""|\#*) continue ;; esac
+          case "$_pline" in *=*) ;; *) continue ;; esac
+          _pk=$(printf '%s' "${_pline%%=*}" | sed 's/[[:space:]]*$//')
+          _pv=$(printf '%s' "${_pline#*=}" | sed 's/^[[:space:]]*//')
+          [ -n "$_pk" ] && "$PAYLOAD/shims/resetprop" -n "$_pk" "$_pv" >> "$LOG" 2>&1 || true
+        done < "$d/system.prop"
+      fi
+    done
+  fi
+fi
+
+D2O_REPLACED=0
+if [ "$XP_HIDE" = "1" ] && lsmod 2>/dev/null | grep -q '^rs_vfs ' && grep -q '/apex/com.android.art/bin/dex2oat' "$VFS_RULES" 2>/dev/null; then
+  D2O_REPLACED=1
+  umount_dex2oat_ns 1
+fi
+sync
+kill -TERM "$OLD_Z64" >> "$LOG" 2>&1
+
+_xp_dir=""
+for _xd in "$MODROOT"/*; do
+  [ -d "$_xd" ] || continue
+  _xid=$(basename "$_xd")
+  case "$_xid" in .*|rezygisk|zygisksu) continue ;; esac
+  [ -f "$_xd/disable" ] && continue
+  if [ -f "$_xd/bin/dex2oat32" ] || [ -f "$_xd/bin/dex2oat64" ]; then
+    _xp_dir="$_xd"
+    break
+  fi
+done
+
+if [ "$AUTO_SCRIPTS" = "1" ]; then
+  if [ -n "$_xp_dir" ] && [ -f "$_xp_dir/service.sh" ]; then
+    for vp in $(ps -eo pid,args 2>/dev/null | awk -v self="$$" '$1 != self && $2 !~ /(^|\/)?(sh|awk|grep|cat|logcat|tail|head)$/ && $0 !~ /manager/ && $0 ~ /(^|[ \/.=])(vectord|lspd)($|[ ])/ {print $1}'); do
+      kill -TERM "$vp" 2>/dev/null || true
+    done
+    sleep 0.3
+    for vp in $(ps -eo pid,args 2>/dev/null | awk -v self="$$" '$1 != self && $2 !~ /(^|\/)?(sh|awk|grep|cat|logcat|tail|head)$/ && $0 !~ /manager/ && $0 ~ /(^|[ \/.=])(vectord|lspd)($|[ ])/ {print $1}'); do
+      kill -KILL "$vp" 2>/dev/null || true
+    done
+    sleep 1.2
+  else
+    sleep 1.5
+  fi
+  for d in "$MODROOT"/*; do
+    [ -d "$d" ] || continue
+    id=$(basename "$d"); case "$id" in .*|rezygisk|zygisksu) continue ;; esac
+    [ -f "$d/disable" ] && continue
+    if [ -f "$d/service.sh" ]; then
+      echo "[$(date)] service.sh: $id" >> "$LOG"
+      : > "$PAYLOAD/svc_${id}.log"
+      (cd "$d" && MODDIR="$d" setsid sh -c 'if [ -x /system/bin/runcon ] && printf %s u:r:rs_core:s0 >/sys/fs/selinux/context 2>/dev/null; then exec /system/bin/runcon u:r:rs_core:s0 /system/bin/sh "$1"; else exec /system/bin/sh "$1"; fi' _ "$d/service.sh" </dev/null >>"$PAYLOAD/svc_${id}.log" 2>&1 &)
+    fi
+  done
+fi
+
+if [ "$AUTO_SCRIPTS" = "1" ] && [ "$D2O_REPLACED" = "1" ]; then
+  _expect=0
+  [ -n "$_xp_dir" ] && [ -f "$_xp_dir/bin/dex2oat32" ] && _expect=$((_expect + 1))
+  [ -n "$_xp_dir" ] && [ -f "$_xp_dir/bin/dex2oat64" ] && _expect=$((_expect + 1))
+  _w=0; _cur=0
+  while [ "$_w" -lt 25 ]; do
+    _cur=$(grep -c '/apex/com.android.art/bin/dex2oat' /proc/1/mountinfo 2>/dev/null || true)
+    [ -z "$_cur" ] && _cur=0
+    [ "$_expect" -gt 0 ] && [ "$_cur" -ge "$_expect" ] 2>/dev/null && break
+    sleep 0.2
+    _w=$((_w + 1))
+  done
+  [ "$_cur" -gt 0 ] 2>/dev/null && sleep 0.2
+  umount_dex2oat_ns 1
+  for _zp in $(pidof zygote64 webview_zygote 2>/dev/null); do
+    umount_dex2oat_ns "$_zp"
+  done
+  echo "[$(date)] dex2oat umounted (PID1_left=$(grep -c '/apex/com.android.art/bin/dex2oat' /proc/1/mountinfo 2>/dev/null || true))" >> "$LOG"
+fi
+
+sleep 5
+Z64=$(pidof zygote64 2>/dev/null | awk '{print $1}')
+echo "[$(date)] t+6s Z64=$Z64 $(grep '^description=' "$MODDIR/module.prop" 2>/dev/null)" >> "$LOG"
+sync
+sleep 9
+Z64=$(pidof zygote64 2>/dev/null | awk '{print $1}')
+echo "[$(date)] t+15s Z64=$Z64 SE=$(od -An -tu4 -N20 /sys/fs/selinux/status 2>/dev/null | awk '{$1=$1;print}') $(grep '^description=' "$MODDIR/module.prop" 2>/dev/null)" >> "$LOG"
+sync
+EOS
+    chmod 0755 "$SOFT_REBOOT_SH"
+    setsid sh "$SOFT_REBOOT_SH" </dev/null >/dev/null 2>&1 &
+    echo "OK: 软重启已触发"
+    ;;
+
+  su_status)
+    _dpid=$(get_su_daemon_pid)
+    _kready=0; [ -f /sys/module/rs_vfs/parameters/su_uids ] && _kready=1
+    _kuids=""; [ "$_kready" = "1" ] && _kuids=$(cat /sys/module/rs_vfs/parameters/su_uids 2>/dev/null | tr -d ' \r\n')
+    _auids=$(read_su_allow_csv)
+    echo "SU_DAEMON_PID=$_dpid"
+    echo "SU_KERNEL_READY=$_kready"
+    echo "SU_ALLOW_UIDS=$_auids"
+    echo "SU_KERNEL_UIDS=$_kuids"
+    ;;
+
+  su_set_uids)
+    _csv=$(write_su_allow_file "$ARG2")
+    _se_mode="${ARG3:-bl_fast}"
+    if [ -n "$_csv" ]; then
+      su_ensure_runtime "$_se_mode" || exit $?
+    else
+      su_cleanup_runtime
+    fi
+    echo "OK: $_csv"
+    ;;
+
+  list_modules)
+    [ -d "$MODROOT" ] || exit 0
+    for d in "$MODROOT"/*; do
+      [ -d "$d" ] || continue
+      id=$(basename "$d"); case "$id" in .*) continue ;; esac
+      name="$id"; ver=""; author=""; desc=""
+      if [ -f "$d/module.prop" ]; then
+        n=$(grep '^name=' "$d/module.prop" | head -n1 | cut -d= -f2-); [ -n "$n" ] && name=$(clean_val "$n")
+        ver=$(clean_val "$(grep '^version=' "$d/module.prop" | head -n1 | cut -d= -f2-)")
+        author=$(clean_val "$(grep '^author=' "$d/module.prop" | head -n1 | cut -d= -f2-)")
+        desc=$(clean_val "$(grep '^description=' "$d/module.prop" | head -n1 | cut -d= -f2-)")
+      fi
+      en=1; [ -f "$d/disable" ] && en=0
+      hz=0; { [ -d "$d/zygisk" ] || [ -f "$d/zn_modules.txt" ]; } && hz=1
+      hw=0; [ -f "$d/webroot/index.html" ] && hw=1
+      ha=0; [ -f "$d/action.sh" ] && ha=1
+      hs=0; { [ -d "$d/system" ] || [ -d "$d/vendor" ] || [ -d "$d/product" ] || [ -d "$d/system_ext" ] || [ -d "$d/odm" ]; } && hs=1
+      hsp=0; [ -f "$d/sepolicy.rule" ] && hsp=1
+      hsh=0; { [ -f "$d/post-fs-data.sh" ] || [ -f "$d/service.sh" ]; } && hsh=1
+      hm=0; [ -f "$d/manager.apk" ] && hm=1
+      hsvc=0; [ -f "$d/service.sh" ] && hsvc=1
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$id" "$name" "$ver" "$author" "$desc" "$en" "$hz" "$hw" "$ha" "$hs" "$hsp" "$hsh" "$hm" "$hsvc"
+    done
+    ;;
+
+  install_module)
+    ID="$ARG2"; TAR_FILE="$PAYLOAD/mod_install.tar"
+    valid_mod_id "$ID" || { echo "ERR: 非法模块 ID: $ID"; rm -f "$TAR_FILE"; exit 1; }
+    [ -f "$TAR_FILE" ] || { echo "ERR: 找不到安装载荷"; exit 2; }
+    install_shims
+    UNPACK="$PAYLOAD/mod_unpack_$ID"; STAGE="/data/adb/modules_update/$ID"; DEST="$MODROOT/$ID"
+    rm -rf "$UNPACK" "$STAGE" "$PAYLOAD/install.pid"
+    mkdir -p "$UNPACK" "/data/adb/modules_update" "$STAGE" || { rm -f "$TAR_FILE"; exit 3; }
+    tar -xf "$TAR_FILE" -C "$UNPACK" 2>&1 || { echo "ERR: 解压载荷失败"; rm -rf "$UNPACK" "$STAGE" "$TAR_FILE"; exit 4; }
+    rm -f "$TAR_FILE"
+    [ -f "$UNPACK/module.prop" ] || { echo "ERR: 缺少 module.prop"; rm -rf "$UNPACK" "$STAGE"; exit 5; }
+
+    RAN_CUSTOMIZE=0
+    if [ -f "$UNPACK/customize.sh" ]; then
+      RAN_CUSTOMIZE=1
+      CUST_TMP="$PAYLOAD/mod_tmp_$ID"; rm -rf "$CUST_TMP"; mkdir -p "$CUST_TMP"
+      cp -f "$UNPACK/module.prop" "$CUST_TMP/module.prop"
+      printf '\120\113\005\006\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' > "$PAYLOAD/dummy.zip"
+      chmod 0644 "$PAYLOAD/dummy.zip" 2>/dev/null || true
+
+      if ! grep -Eq '^[[:space:]]*SKIPUNZIP=1' "$UNPACK/customize.sh"; then
+        for item in "$UNPACK"/*; do
+          [ -e "$item" ] || [ -L "$item" ] || continue
+          b=$(basename "$item")
+          [ "$b" = "META-INF" ] && continue
+          cp -af "$item" "$STAGE/"
+        done
+      fi
+
+      API_NUM=$(getprop ro.build.version.sdk)
+      cat > "$CUST_TMP/env.sh" <<ENVEOF
+export PATH="$PAYLOAD/shims:/system/bin:/system/xbin:/vendor/bin:\$PATH"
+export BOOTMODE=true MAGISK_VER="28.0" MAGISK_VER_CODE=28000 KSU="" APATCH=""
+export API="$API_NUM" ARCH="arm64" IS64BIT=true
+export MODID="$ID" NVBASE="/data/adb"
+export MODPATH="$STAGE" TMPDIR="$CUST_TMP"
+export ZIPFILE="$PAYLOAD/dummy.zip" UNPACK_DIR="$UNPACK" OUTFD=1
+export REPLACE="" REMOVE=""
+RS_PAYLOAD_DIR="$PAYLOAD"
+ENVEOF
+
+      cat > "$CUST_TMP/run_cust.sh" <<'RCUST'
+. "$1"
+echo "$$" > "$RS_PAYLOAD_DIR/install.pid"
+ui_print() { printf '%s\n' "$*"; }
+abort() { printf 'ABORT: %s\n' "$*"; exit 1; }
+mktouch() { mkdir -p "$(dirname "$1")"; touch "$1"; [ -n "${2:-}" ] && chmod "$2" "$1"; }
+grep_prop() {
+  REGEX="s/^$1=//p"
+  shift
+  if [ $# -eq 0 ]; then
+    cat /system/build.prop 2>/dev/null | tr -d '\r' | sed -n "$REGEX" | head -n 1
+  else
+    cat "$@" 2>/dev/null | tr -d '\r' | sed -n "$REGEX" | head -n 1
+  fi
+}
+set_perm() { chown "$2:$3" "$1" 2>/dev/null || true; chmod "$4" "$1" 2>/dev/null || true; [ -n "${5:-}" ] && chcon "$5" "$1" 2>/dev/null || true; }
+set_perm_recursive() { chown -R "$2:$3" "$1" 2>/dev/null || true; find "$1" -type d -exec chmod "$4" {} + 2>/dev/null || true; find "$1" -type f -exec chmod "$5" {} + 2>/dev/null || true; [ -n "${6:-}" ] && chcon -R "$6" "$1" 2>/dev/null || true; }
+sha256sum() {
+  _c_mode=0; _c_file=""
+  for _a in "$@"; do
+    case "$_a" in
+      -c|--check) _c_mode=1 ;;
+      -) _c_file="" ;;
+      -*) ;;
+      *) [ "$_c_mode" = "1" ] && _c_file="$_a" ;;
+    esac
+  done
+  if [ "$_c_mode" = "1" ]; then
+    _check_stream() {
+      _rc=0
+      while IFS= read -r _eh _ef || [ -n "$_eh" ]; do
+        [ -z "$_eh" ] && continue
+        case "$_eh" in \#*) continue ;; esac
+        _ef="${_ef#\*}"
+        [ -n "$_ef" ] || continue
+        _gh=$(/system/bin/sha256sum "$_ef" 2>/dev/null | awk '{print $1}')
+        [ "$_gh" = "$_eh" ] || { _rc=1; break; }
+      done
+      return $_rc
+    }
+    if [ -n "$_c_file" ]; then
+      [ -f "$_c_file" ] || return 1
+      _check_stream < "$_c_file"
+    else
+      _check_stream
+    fi
+    return $?
+  fi
+  /system/bin/sha256sum "$@"
+}
+unzip() { "$RS_PAYLOAD_DIR/shims/unzip" "$@"; }
+cd "$TMPDIR" || exit 1
+. "$UNPACK_DIR/customize.sh" </dev/null
+_cust_rc=$?
+if [ "$_cust_rc" -eq 0 ]; then
+  rm -f "$MODPATH/.rs_replace" "$MODPATH/.rs_remove"
+  if [ -n "${REPLACE:-}" ]; then
+    for _ri in $REPLACE; do
+      case "$_ri" in /*) printf '%s\n' "$_ri" >> "$MODPATH/.rs_replace" ;; esac
+    done
+  fi
+  if [ -n "${REMOVE:-}" ]; then
+    for _ri in $REMOVE; do
+      case "$_ri" in /*) printf '%s\n' "$_ri" >> "$MODPATH/.rs_remove" ;; esac
+    done
+  fi
+fi
+exit "$_cust_rc"
+RCUST
+      chmod 0755 "$CUST_TMP/run_cust.sh"
+
+      run_in_core /system/bin/sh "$CUST_TMP/run_cust.sh" "$CUST_TMP/env.sh" 2>&1
+      CUST_RC=$?
+      rm -rf "$CUST_TMP" "$UNPACK" "$PAYLOAD/install.pid"
+      [ "$CUST_RC" -eq 0 ] || { echo "ERR: customize.sh 失败 (rc=$CUST_RC)"; rm -rf "$STAGE"; exit 6; }
+      [ -f "$STAGE/module.prop" ] || { echo "ERR: 未生成 module.prop"; rm -rf "$STAGE"; exit 7; }
+    else
+      rm -rf "$STAGE"; mv "$UNPACK" "$STAGE"
+      if [ -d "$STAGE/zygisk" ]; then
+        rm -f "$STAGE/zygisk/x86_64.so" "$STAGE/zygisk/x86.so" "$STAGE/zygisk/armeabi-v7a.so"
+      fi
+      chown -R 0:0 "$STAGE" 2>/dev/null || true
+      find "$STAGE" -type d -exec chmod 0755 {} + 2>/dev/null || true
+      find "$STAGE" -type f -name '*.sh' -exec chmod 0755 {} + 2>/dev/null || true
+      [ -d "$STAGE/bin" ] && chmod -R 0755 "$STAGE/bin" 2>/dev/null || true
+    fi
+    if [ -d "$STAGE/zygisk" ]; then
+      chmod 0755 "$STAGE/zygisk"
+      find "$STAGE/zygisk" -type f -name '*.so' -exec chmod 0644 {} + 2>/dev/null || true
+      chcon -R u:object_r:system_lib_file:s0 "$STAGE/zygisk" 2>/dev/null || true
+    fi
+    [ -f "$STAGE/module.prop.bak" ] || cp -f "$STAGE/module.prop" "$STAGE/module.prop.bak" 2>/dev/null || true
+    rm -rf "$DEST"; mv "$STAGE" "$DEST" || { echo "ERR: 写入 $DEST 失败"; rm -rf "$STAGE"; exit 8; }
+    echo "OK: 模块 $ID 已安装 (customize=$RAN_CUSTOMIZE)"; exit 0
+    ;;
+
+  install_manager)
+    ID="$ARG2"; valid_mod_id "$ID" || exit 1; APK="$MODROOT/$ID/manager.apk"; [ -f "$APK" ] || exit 2
+    TMP_APK="/data/local/tmp/.rs_mgr_${ID}.apk"; cp -f "$APK" "$TMP_APK" || exit 3; chmod 0644 "$TMP_APK"
+    OUT=$(pm install -r --user 0 "$TMP_APK" 2>&1); RC=$?; rm -f "$TMP_APK"; echo "$OUT"; exit $RC ;;
+
+  toggle_module)
+    ID="$ARG2"; ENABLE="${ARG3:-1}"; valid_mod_id "$ID" || exit 1; DEST="$MODROOT/$ID"; [ -d "$DEST" ] || exit 2
+    [ "$ENABLE" = "1" ] && { rm -f "$DEST/disable"; echo "OK: 已启用 $ID"; } || { touch "$DEST/disable"; echo "OK: 已禁用 $ID"; } ;;
+
+  uninstall_module)
+    ID="$ARG2"; valid_mod_id "$ID" || exit 1; DEST="$MODROOT/$ID"; [ -d "$DEST" ] || exit 2
+    [ -f "$DEST/uninstall.sh" ] && (cd "$DEST" && sh "$DEST/uninstall.sh") 2>&1 || true
+    rm -rf "$DEST" "$PAYLOAD/svc_${ID}.log"; echo "OK: 已卸载 $ID" ;;
+
+  run_action)
+    ID="$ARG2"; valid_mod_id "$ID" || exit 1; DEST="$MODROOT/$ID"; [ -f "$DEST/action.sh" ] || exit 2
+    install_shims; export PATH="$PAYLOAD/shims:$PATH"; cd "$DEST" && run_in_core /system/bin/sh "$DEST/action.sh" 2>&1 ;;
+
+  run_mod_scripts)
+    TARGET="${ARG2:-all}"; RAN=0; install_shims; export PATH="$PAYLOAD/shims:$PATH"
+    for d in "$MODROOT"/*; do
+      [ -d "$d" ] || continue; id=$(basename "$d"); case "$id" in .*|rezygisk|zygisksu) continue ;; esac
+      [ "$TARGET" != "all" ] && [ "$id" != "$TARGET" ] && continue; [ -f "$d/disable" ] && continue
+      if [ -f "$d/post-fs-data.sh" ]; then echo "=== [$id] post-fs-data.sh ==="; (cd "$d" && MODDIR="$d" run_in_core /system/bin/sh "$d/post-fs-data.sh") 2>&1 || true; RAN=$((RAN + 1)); fi
+      if [ -f "$d/service.sh" ]; then echo "=== [$id] service.sh ==="; : > "$PAYLOAD/svc_${id}.log"; (cd "$d" && MODDIR="$d" setsid run_in_core /system/bin/sh "$d/service.sh" </dev/null >>"$PAYLOAD/svc_${id}.log" 2>&1 &) ; RAN=$((RAN + 1)); fi
+    done; echo "OK: 已触发 $RAN 个模块脚本" ;;
+
+  read_sepolicy)
+    ID="$ARG2"; valid_mod_id "$ID" || exit 1; F="$MODROOT/$ID/sepolicy.rule"; [ -f "$F" ] && cat "$F" || echo "(无 sepolicy.rule)" ;;
+
+  read_svc_log)
+    ID="$ARG2"; valid_mod_id "$ID" || exit 1; F="$PAYLOAD/svc_${ID}.log"; [ -f "$F" ] && tail -n 120 "$F" || echo "(暂无脚本日志)" ;;
+
+  logs)
+    echo "=== 最近软重启注入日志 ==="; [ -f "$REBOOT_LOG" ] && cat "$REBOOT_LOG" || echo "(暂无)"; echo ""
+    echo "=== NyaZygisk 阶段日志 ==="; [ -f "$MON_LOG" ] && tail -n 20 "$MON_LOG" || echo "(暂无)"; echo ""
+    echo "=== dmesg (rz_sepolicy / rs_vfs) ==="; dmesg 2>/dev/null | grep -E 'rz_sepolicy|rs_vfs' | tail -n 25; echo ""
+    echo "=== logcat (zygisk/nya) ==="; logcat -d 2>/dev/null | grep -ivE 'AccessibilityWindowManager|ContextAware|Typeface|Font' | grep -iE 'zygisk|nyazygisk|sys_bridge' | tail -n 30 ;;
+
+  *) echo "unknown cmd: $CMD"; exit 1 ;;
+esac

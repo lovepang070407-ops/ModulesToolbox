@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# 自动下载、打补丁、编译 Standalone 版 NyaZygisk (仅 arm64-v8a)
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WORK="$HOME/nyazygisk_build_tmp"
+rm -rf "$WORK" && mkdir -p "$WORK"
+git clone --depth 1 --recurse-submodules https://github.com/HSSkyBoy/NyaZygisk.git "$WORK"
+
+# 1. Standalone 补丁 (放行 RootImpl::None)
+python3 - <<'PY'
+from pathlib import Path
+p = Path.home() / "nyazygisk_build_tmp/zygiskd/src/zygiskd.rs"
+s = p.read_text()
+old = "        | root_impl::RootImpl::Magisk => {"
+new = "        | root_impl::RootImpl::Magisk\n        | root_impl::RootImpl::None => {"
+assert old in s, "patch failed"
+p.write_text(s.replace(old, new, 1))
+print("Standalone patch applied!")
+PY
+
+# 2. 编译 arm64-v8a
+export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/android-sdk}}"
+export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$HOME/.cargo/bin:$PATH"
+NDK="${NDK:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+  if [ -d "$HOME/android-sdk/ndk/27.2.12479018" ]; then
+    NDK="$HOME/android-sdk/ndk/27.2.12479018"
+  elif [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "$ANDROID_NDK_LATEST_HOME" ]; then
+    NDK="$ANDROID_NDK_LATEST_HOME"
+  else
+    _SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/android-sdk}}"
+    NDK="$(ls -d "$_SDK"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+  fi
+fi
+[ -n "$NDK" ] && [ -d "$NDK" ] || { echo "ERR: 未找到 Android NDK" >&2; exit 1; }
+STRIP="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+WORK_DIR="/data/system_de/0/.nz"
+VER="v2.7.0-standalone"
+
+ABI="arm64-v8a"
+TRIPLE="aarch64-linux-android"
+rustup target add "$TRIPLE"
+(
+  cd "$WORK/zygiskd"
+  ANDROID_NDK_HOME="$NDK" MIN_APATCH_VERSION=10762 MIN_KSU_VERSION=10940 MAX_KSU_VERSION=50000 MIN_MAGISK_VERSION=26402 \
+  ZKSU_VERSION="$VER" WORK_DIRECTORY="$WORK_DIR" \
+  cargo ndk -t "$ABI" --platform 25 build --release --target-dir "$WORK/zygiskd/build_$ABI"
+)
+
+COMMON_FLAGS="-Wall -Wextra -fno-rtti -fno-exceptions -fno-stack-protector -fomit-frame-pointer -Oz -flto -fvisibility=hidden -fno-unwind-tables -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections"
+LD_FLAGS="-Oz -flto -Wl,--exclude-libs,ALL -Wl,--gc-sections -Wl,--icf=safe -Wl,--strip-all -Wl,--pack-dyn-relocs=android"
+BDIR="$WORK/loader/build_$ABI"
+cmake -S "$WORK/loader/src" -B "$BDIR" -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI="$ABI" -DANDROID_PLATFORM=android-25 -DCMAKE_BUILD_TYPE=Release \
+  -DZKSU_VERSION="$VER" -DCMAKE_C_FLAGS="-std=c18 $COMMON_FLAGS" -DCMAKE_CXX_FLAGS="$COMMON_FLAGS -fvisibility-inlines-hidden" \
+  -DCMAKE_SHARED_LINKER_FLAGS="$LD_FLAGS" -DCMAKE_EXE_LINKER_FLAGS="$LD_FLAGS"
+cmake --build "$BDIR" --target zygisk libzygisk_ptrace.so sys_bridge -j"$(nproc)"
+
+# 3. 同步回工程 assets (清理 32 位遗留)
+DEST_NYA="$ROOT_DIR/app/src/main/assets/nyazygisk"
+rm -rf "$DEST_NYA/lib" "$DEST_NYA/bin/zygiskd32" "$DEST_NYA/bin/zygisk-ptrace32"
+mkdir -p "$DEST_NYA/bin" "$DEST_NYA/lib64"
+cp -f "$WORK/zygiskd/build_arm64-v8a/aarch64-linux-android/release/zygiskd" "$DEST_NYA/bin/zygiskd64"
+cp -f "$WORK/loader/build_arm64-v8a/libzygisk_ptrace.so" "$DEST_NYA/bin/zygisk-ptrace64"
+cp -f "$WORK/loader/build_arm64-v8a/libzygisk.so" "$DEST_NYA/lib64/libzygisk.so"
+cp -f "$WORK/loader/build_arm64-v8a/libsys_bridge.so" "$DEST_NYA/lib64/libsys_bridge.so"
+
+"$STRIP" --strip-all -R .comment "$DEST_NYA/bin/zygiskd64"
+rm -rf "$WORK"
+echo "NyaZygisk Standalone (arm64-v8a) 构建完成并已同步进 assets!"

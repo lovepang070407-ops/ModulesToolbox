@@ -1,0 +1,197 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">模块工具箱</string>
+    <string name="app_title">模块工具箱</string>
+    <string name="tab_home">主页</string>
+    <string name="tab_modules">模块</string>
+    <string name="tab_app_access">App 授权</string>
+    <string name="tab_settings">设置</string>
+
+    <string name="ok">知道了</string>
+    <string name="cancel">取消</string>
+    <string name="close">关闭</string>
+    <string name="copy">复制</string>
+    <string name="copied">已复制</string>
+    <string name="refresh">刷新</string>
+    <string name="refreshed">状态已刷新</string>
+    <string name="refresh_failed">刷新失败: %1$s</string>
+    <string name="confirm_exec">确认执行</string>
+    <string name="more">更多</string>
+    <string name="back">返回</string>
+    <string name="diag">诊断</string>
+    <string name="unknown_version">未知版本</string>
+    <string name="none_log">(暂无日志)</string>
+
+    <string name="cd_quick_reboot">快捷重启</string>
+    <string name="reboot_system">重启手机（彻底退出核心）</string>
+    <string name="reboot_soft">软重启注入</string>
+    <string name="reboot_fastboot">重启到 Fastboot</string>
+    <string name="reboot_fastbootd">重启到 Fastbootd</string>
+    <string name="reboot_recovery">重启到 Recovery</string>
+    <string name="reboot_edl">重启到 EDL (9008)</string>
+    <string name="reboot_confirm_title">确认%1$s</string>
+    <string name="reboot_confirm_msg">即将执行「%1$s」，请确认当前没有正在写入的重要数据。</string>
+    <string name="reboot_busy">正在执行 %1$s ...</string>
+    <string name="reboot_failed">%1$s 失败</string>
+
+    <string name="su_probing">正在申请 su 权限...</string>
+    <string name="su_auto_probing">正在自动申请 su ...</string>
+    <string name="su_auto_timeout">自动申请超时</string>
+    <string name="su_denied">未获取 SU 权限</string>
+    <string name="su_timeout_reason">自动申请 su 超时（%1$s），可手动输入 su 路径重试：</string>
+    <string name="su_denied_reason">自动申请 su 失败或被拒绝（%1$s），可手动输入 su 路径：</string>
+    <string name="su_manual_reason">当前可手动输入或更换底层 su 路径：</string>
+    <string name="su_change_reason">输入新的底层 su 路径：</string>
+    <string name="su_dialog_title">手动指定 su 路径</string>
+    <string name="su_path_label">su 路径或命令</string>
+    <string name="su_validating">正在验证 %1$s ...</string>
+    <string name="su_saved_toast">已保存并连接: %1$s</string>
+    <string name="su_verify_failed">验证失败（%1$s），请检查路径后重试：</string>
+    <string name="su_verify_save">验证并保存</string>
+    <string name="su_auto_retry">自动重试</string>
+    <string name="su_manual_btn">手动输入 su</string>
+    <string name="su_not_connected">SU 未获取</string>
+    <string name="su_connected">SU 已获取</string>
+    <string name="su_path_title">底层 SU 路径</string>
+    <string name="su_auto_apply">自动申请</string>
+    <string name="su_change">修改</string>
+
+    <string name="status_running_ver">NyaZygisk %1$s 运行中</string>
+    <string name="status_running_plain">NyaZygisk 运行中</string>
+    <string name="status_ready_ver">NyaZygisk %1$s 已就绪</string>
+    <string name="status_ready_plain">Monitor 已就绪</string>
+    <string name="core_control">核心控制</string>
+    <string name="btn_start_core">启动核心</string>
+    <string name="btn_soft_reboot">软重启注入</string>
+    <string name="env_and_status">环境与状态</string>
+    <string name="row_kernel">内核版本</string>
+    <string name="row_su_ctx">底层 SU 上下文</string>
+    <string name="row_core_domain">核心 SU 上下文</string>
+    <string name="row_selinux">SELinux</string>
+    <string name="row_run_mode">运行模式</string>
+    <string name="row_mount_mode">挂载模式</string>
+    <string name="row_mount_stealth">挂载隐藏</string>
+    <string name="row_monitor">Monitor</string>
+    <string name="row_zygiskd">zygiskd64</string>
+    <string name="row_zygote64">zygote64</string>
+
+    <string name="val_not_applied">未应用</string>
+    <string name="val_rs_core_ready">rs_core 就绪</string>
+    <string name="val_not_running">未运行</string>
+    <string name="val_running_pid">运行中 (PID %1$s)</string>
+    <string name="val_injected_pid">已注入 (PID %1$s)</string>
+    <string name="val_not_injected">未注入</string>
+    <string name="val_none">无</string>
+
+    <string name="banner_settings_dirty">设置已修改，软重启后生效</string>
+    <string name="banner_modules_dirty">有模块或设置变更，软重启后生效</string>
+    <string name="btn_soft_reboot_now">立即软重启</string>
+    <string name="soft_reboot_title">软重启注入 Zygote</string>
+    <string name="soft_reboot_script_tip">\n会按顺序自动运行已启用模块的 post-fs-data.sh、system.prop 和 service.sh。</string>
+    <string name="soft_reboot_msg">将重启 NyaZygisk monitor 并向 zygote64 发送重启信号以加载全部启用模块。%1$s\n\n桌面会短暂重启，请等待约 20 秒后重开工具箱。</string>
+    <string name="soft_reboot_confirm">确认软重启</string>
+    <string name="soft_reboot_preparing">正在准备并触发软重启...</string>
+    <string name="soft_reboot_started">正在软重启...</string>
+    <string name="soft_reboot_failed">软重启失败</string>
+    <string name="start_preparing">正在准备核心载荷...</string>
+    <string name="start_done">NyaZygisk 已启动</string>
+    <string name="start_failed">启动核心失败</string>
+
+    <string name="modules_need_su">请先在主页获取 SU 权限。</string>
+    <string name="btn_install_zip">安装模块 (.zip)</string>
+    <string name="btn_terminal">内置终端</string>
+    <string name="modules_empty_title">还没有安装第三方 Zygisk / ZN 模块</string>
+    <string name="modules_empty_desc">点击上方「安装模块 (.zip)」安装模块，然后软重启生效。</string>
+    <string name="badge_disabled">已禁用</string>
+    <string name="badge_loaded">已加载</string>
+    <string name="badge_pending_reboot">待软重启</string>
+    <string name="badge_has_scripts">含脚本</string>
+    <string name="badge_has_manager">含管理器</string>
+    <string name="badge_sys_vfs">system/(VFS)</string>
+    <string name="badge_sys_ofs">system/(OFS)</string>
+    <string name="badge_sys_both">system/(VFS+OFS)</string>
+    <string name="btn_action">操作</string>
+    <string name="btn_install_manager">装管理器</string>
+    <string name="menu_run_mod_scripts">运行此模块脚本</string>
+    <string name="menu_view_svc_log">查看脚本日志</string>
+    <string name="menu_view_sepolicy">查看 sepolicy.rule</string>
+    <string name="menu_uninstall">卸载模块</string>
+
+    <string name="uninstall_title">卸载模块</string>
+    <string name="uninstall_msg">确认卸载「%1$s」(%2$s)？\n如有 uninstall.sh 将先执行，软重启后彻底清除残留。</string>
+    <string name="uninstall_confirm">确认卸载</string>
+    <string name="uninstall_busy">正在卸载 %1$s ...</string>
+    <string name="uninstall_done">已卸载 %1$s</string>
+    <string name="uninstall_failed">卸载失败</string>
+
+    <string name="install_reading">正在读取模块压缩包...</string>
+    <string name="install_done">已安装 %1$s，软重启后生效</string>
+    <string name="install_failed">模块安装失败</string>
+    <string name="script_running_one">正在运行 %1$s 脚本 ...</string>
+    <string name="script_output_title">%1$s 脚本输出</string>
+    <string name="action_running">正在执行 %1$s action.sh ...</string>
+    <string name="action_title">%1$s Action</string>
+    <string name="mgr_installing">正在安装 %1$s 配套管理器 ...</string>
+    <string name="mgr_installed">管理器已安装</string>
+    <string name="mgr_failed">管理器安装失败</string>
+    <string name="toggle_enabling">正在启用 %1$s ...</string>
+    <string name="toggle_disabling">正在禁用 %1$s ...</string>
+
+    <string name="webui_loading">正在加载 %1$s WebUI ...</string>
+    <string name="webui_not_found">未找到可用的 webroot/index.html</string>
+    <string name="webui_diag_title">WebUI 诊断信息</string>
+    <string name="webui_diag_copied">已复制诊断信息</string>
+
+    <string name="su_mgr_title">App SU 授权管理（白名单）</string>
+    <string name="su_mgr_desc">通过 rs_vfs.ko 仅向已授权 UID 暴露 /system/bin/su，未授权应用返回不存在。工具箱自身继续使用底层 SU。</string>
+    <string name="su_mgr_daemon">rs_sud PID %1$s</string>
+    <string name="su_mgr_standby">待命 (暂无授权 App)</string>
+    <string name="su_mgr_kernel_idle">内核探针待命 (0 个 UID)</string>
+    <string name="su_mgr_kernel_ok">内核热名单就绪 (%1$d 个 UID)</string>
+    <string name="su_mgr_kernel_missing">内核参数未就绪（请重载 rs_vfs.ko）</string>
+    <string name="su_mgr_count">已授权 %1$d 项</string>
+    <string name="su_mgr_search">搜索应用名或包名...</string>
+    <string name="su_mgr_show_sys">显示系统应用</string>
+    <string name="su_mgr_empty">没有匹配的应用</string>
+    <string name="su_mgr_updating">正在更新 SU 授权...</string>
+    <string name="su_mgr_toggle_failed">更新 SU 授权失败</string>
+    <string name="su_mgr_uid_label">UID %1$d</string>
+    <string name="su_mgr_sys_tag">系统</string>
+    <string name="su_mgr_need_su">请先在主页获取 SU 权限。</string>
+
+    <string name="term_clear">清空</string>
+    <string name="term_restart">重启会话</string>
+    <string name="term_hint_ready">正在启动终端...\n</string>
+    <string name="term_input_hint">输入命令...</string>
+    <string name="term_send">执行</string>
+    <string name="term_not_running">终端会话未运行</string>
+
+    <string name="settings_core_mode_title">NyaZygisk 运行模式</string>
+    <string name="chip_agent">Agent</string>
+    <string name="chip_ptrace">Ptrace</string>
+    <string name="toast_ptrace_reboot">已选 Ptrace，因当前 PID 1 已常驻 sys_bridge，重启手机后生效</string>
+    <string name="toast_mode_switched">已切换运行模式为 %1$s（软重启后生效）</string>
+
+    <string name="settings_se_mode_title">内核隐藏方式</string>
+    <string name="settings_se_unsupported">当前内核两种隐藏方案均不支持</string>
+    <string name="toast_se_mode_switched">已切换内核隐藏方式为 %1$s（软重启后生效）</string>
+
+    <string name="settings_xp_hide_title">XP 框架预编译痕迹隐藏</string>
+    <string name="settings_xp_hide_desc">使用 rs_vfs 无挂载接管 Xposed 的 dex2oat</string>
+    <string name="toast_xp_hide_on">已开启 XP 框架预编译痕迹隐藏（软重启后生效）</string>
+    <string name="toast_xp_hide_off">已关闭 XP 框架预编译痕迹隐藏（软重启后生效）</string>
+
+    <string name="settings_vfs_title">模块挂载模式</string>
+    <string name="chip_vfs">VFS</string>
+    <string name="chip_ofs">OFS</string>
+    <string name="chip_vfs_ofs">VFS+OFS</string>
+    <string name="toast_vfs_vfs">已设为 VFS 挂载模式（软重启后生效）</string>
+    <string name="toast_vfs_ofs">已设为 OFS 挂载模式（软重启后生效）</string>
+    <string name="toast_vfs_both">已设为 VFS+OFS 混合模式（软重启后生效）</string>
+
+    <string name="settings_auto_scripts_title">软重启时自动运行模块脚本</string>
+    <string name="settings_auto_scripts_desc">按顺序触发 post-fs-data.sh、system.prop（stealth resetprop）和 service.sh</string>
+    <string name="settings_logs_title">诊断日志</string>
+    <string name="btn_refresh_logs">刷新日志</string>
+    <string name="logs_empty">(暂无日志)</string>
+</resources>

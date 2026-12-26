@@ -1,0 +1,900 @@
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/module.h>
+#include <linux/version.h>
+#include <linux/moduleparam.h>
+#include <linux/kernel.h>
+#include <linux/init.h>
+#include <linux/kprobes.h>
+#include <linux/slab.h>
+#include <linux/vmalloc.h>
+#include <linux/mm.h>
+#include <linux/fs.h>
+#include <linux/mutex.h>
+#include <linux/rcupdate.h>
+#include <linux/string.h>
+#include <linux/types.h>
+
+#include "security.h"
+#include "avc_ss.h"
+#include "services.h"
+#include "policydb.h"
+#include "avtab.h"
+#include "ebitmap.h"
+#include "symtab.h"
+#include "constraint.h"
+
+#define RZ_MAX_RULES_FILE (512 * 1024)
+
+static char *rules_file;
+module_param(rules_file, charp, 0000);
+MODULE_PARM_DESC(rules_file, "Optional path to flattened rules file");
+
+static unsigned long (*p_kln)(const char *name);
+static struct selinux_state *p_selinux_state;
+static struct kmem_cache **p_avtab_node_cachep;
+static typeof(avc_ss_reset) *p_avc_ss_reset;
+static typeof(avtab_search_node) *p_avtab_search_node;
+static typeof(ebitmap_set_bit) *p_ebitmap_set_bit;
+static typeof(symtab_insert) *p_symtab_insert;
+static typeof(filp_open) *p_filp_open;
+static typeof(filp_close) *p_filp_close;
+static typeof(kernel_read) *p_kernel_read;
+
+static int rz_resolve_symbols(void)
+{
+	struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
+	int ret = register_kprobe(&kp);
+	if (ret < 0)
+		return ret;
+	p_kln = (unsigned long (*)(const char *))kp.addr;
+	unregister_kprobe(&kp);
+	if (!p_kln)
+		return -ENOENT;
+
+	p_selinux_state = (void *)p_kln("selinux_state");
+	p_avtab_node_cachep = (void *)p_kln("avtab_node_cachep");
+	p_avc_ss_reset = (void *)p_kln("avc_ss_reset");
+	p_avtab_search_node = (void *)p_kln("avtab_search_node");
+	p_ebitmap_set_bit = (void *)p_kln("ebitmap_set_bit");
+	p_symtab_insert = (void *)p_kln("symtab_insert");
+	p_filp_open = (void *)p_kln("filp_open");
+	p_filp_close = (void *)p_kln("filp_close");
+	p_kernel_read = (void *)p_kln("kernel_read");
+
+	if (!p_selinux_state || !p_avtab_node_cachep || !*p_avtab_node_cachep ||
+	    !p_avc_ss_reset || !p_avtab_search_node || !p_ebitmap_set_bit ||
+	    !p_symtab_insert)
+		return -ENOENT;
+	return 0;
+}
+
+static void *rz_symtab_search(struct symtab *s, const char *name)
+{
+	u32 i;
+	struct hashtab_node *cur;
+
+	if (!s || !s->table.htable || !name)
+		return NULL;
+	for (i = 0; i < s->table.size; i++) {
+		for (cur = s->table.htable[i]; cur; cur = cur->next) {
+			if (cur->key && strcmp((const char *)cur->key, name) == 0)
+				return cur->datum;
+		}
+	}
+	return NULL;
+}
+
+static inline u32 rz_avtab_hash(const struct avtab_key *keyp, u32 mask)
+{
+	static const u32 c1 = 0xcc9e2d51;
+	static const u32 c2 = 0x1b873593;
+	static const u32 r1 = 15;
+	static const u32 r2 = 13;
+	static const u32 m = 5;
+	static const u32 n = 0xe6546b64;
+	u32 hash = 0;
+
+#define mix(input) { \
+	u32 v = input; \
+	v *= c1; \
+	v = (v << r1) | (v >> (32 - r1)); \
+	v *= c2; \
+	hash ^= v; \
+	hash = (hash << r2) | (hash >> (32 - r2)); \
+	hash = hash * m + n; \
+}
+	mix(keyp->target_class);
+	mix(keyp->target_type);
+	mix(keyp->source_type);
+#undef mix
+
+	hash ^= hash >> 16;
+	hash *= 0x85ebca6b;
+	hash ^= hash >> 13;
+	hash *= 0xc2b2ae35;
+	hash ^= hash >> 16;
+	return hash & mask;
+}
+
+static int g_constraints_updated;
+
+static int rz_ebitmap_get_bit(const struct ebitmap *e, unsigned long bit)
+{
+	struct ebitmap_node *n;
+
+	if (!e || e->highbit <= bit)
+		return 0;
+	for (n = e->node; n; n = n->next) {
+		if (n->startbit > bit)
+			return 0;
+		if ((bit - n->startbit) < EBITMAP_SIZE)
+			return ebitmap_node_get_bit(n, bit);
+	}
+	return 0;
+}
+
+static void rz_sync_constraint_list(struct constraint_node *list, u32 type_val, u32 attr_val)
+{
+	struct constraint_node *n;
+	struct constraint_expr *e;
+
+	for (n = list; n; n = n->next) {
+		for (e = n->expr; e; e = e->next) {
+			if (e->expr_type != CEXPR_NAMES)
+				continue;
+			if (!(e->attr & CEXPR_TYPE))
+				continue;
+			if (e->type_names) {
+				if (e->type_names->flags)
+					continue;
+				if (rz_ebitmap_get_bit(&e->type_names->negset, attr_val - 1))
+					continue;
+				if (rz_ebitmap_get_bit(&e->type_names->types, attr_val - 1) ||
+				    rz_ebitmap_get_bit(&e->names, attr_val - 1)) {
+					if (p_ebitmap_set_bit(&e->names, type_val - 1, 1) == 0)
+						g_constraints_updated++;
+				}
+			} else if (rz_ebitmap_get_bit(&e->names, attr_val - 1)) {
+				if (p_ebitmap_set_bit(&e->names, type_val - 1, 1) == 0)
+					g_constraints_updated++;
+			}
+		}
+	}
+}
+
+static void rz_sync_constraints(struct policydb *db, u32 type_val, u32 attr_val)
+{
+	u32 i;
+	struct hashtab_node *cur;
+
+	if (!db || !db->p_classes.table.htable || type_val == 0 || attr_val == 0)
+		return;
+	for (i = 0; i < db->p_classes.table.size; i++) {
+		for (cur = db->p_classes.table.htable[i]; cur; cur = cur->next) {
+			struct class_datum *cd = cur->datum;
+
+			if (!cd)
+				continue;
+			rz_sync_constraint_list(cd->constraints, type_val, attr_val);
+			rz_sync_constraint_list(cd->validatetrans, type_val, attr_val);
+		}
+	}
+}
+
+static int rz_add_type_attr(struct policydb *db, const char *type_name,
+			    const char *attr_name)
+{
+	struct type_datum *td, *ad;
+	int ret;
+
+	td = rz_symtab_search(&db->p_types, type_name);
+	ad = rz_symtab_search(&db->p_types, attr_name);
+	if (!td || !ad)
+		return -ENOENT;
+	if (td->value == 0 || td->value > db->p_types.nprim ||
+	    ad->value == 0 || ad->value > db->p_types.nprim)
+		return -ERANGE;
+
+	ret = p_ebitmap_set_bit(&db->type_attr_map_array[td->value - 1],
+				ad->value - 1, 1);
+	if (ret)
+		return ret;
+	ret = p_ebitmap_set_bit(&db->type_attr_map_array[ad->value - 1],
+				td->value - 1, 1);
+	if (ret)
+		return ret;
+	rz_sync_constraints(db, td->value, ad->value);
+	return 0;
+}
+
+static int rz_add_type_ex(struct policydb *db, const char *name,
+			  const char *attr1, const char *attr2, bool is_domain)
+{
+	struct type_datum *td, *a1 = NULL, *a2 = NULL;
+	struct role_datum *role;
+	const char *role_name = is_domain ? "r" : "object_r";
+	char *name_copy = NULL;
+	char **new_names = NULL, **old_names;
+	struct type_datum **new_structs = NULL, **old_structs;
+	struct ebitmap *new_tattr = NULL, *old_tattr;
+	u32 old_val, new_val;
+	int ret;
+
+	role = rz_symtab_search(&db->p_roles, role_name);
+	if (!role) {
+		pr_err("rz_sepolicy: role %s not found\n", role_name);
+		return -ENOENT;
+	}
+
+	td = rz_symtab_search(&db->p_types, name);
+	if (td) {
+		if (attr1 && rz_add_type_attr(db, name, attr1) < 0)
+			pr_info("rz_sepolicy: attr %s missing for %s\n", attr1, name);
+		if (attr2 && rz_add_type_attr(db, name, attr2) < 0)
+			pr_info("rz_sepolicy: attr %s missing for %s\n", attr2, name);
+		if (is_domain && td->value > 0 && td->value <= db->p_types.nprim)
+			p_ebitmap_set_bit(&role->types, td->value - 1, 1);
+		return 0;
+	}
+
+	old_val = db->p_types.nprim;
+	new_val = old_val + 1;
+	if (new_val > 65535)
+		return -ENOSPC;
+
+	if (attr1) {
+		a1 = rz_symtab_search(&db->p_types, attr1);
+		if (!a1)
+			pr_info("rz_sepolicy: attr %s not found for new type %s\n", attr1, name);
+	}
+	if (attr2) {
+		a2 = rz_symtab_search(&db->p_types, attr2);
+		if (!a2)
+			pr_info("rz_sepolicy: attr %s not found for new type %s\n", attr2, name);
+	}
+
+	name_copy = kstrdup(name, GFP_KERNEL);
+	td = kzalloc(sizeof(*td), GFP_KERNEL);
+	new_names = kvcalloc(new_val, sizeof(*new_names), GFP_KERNEL);
+	new_structs = kvcalloc(new_val, sizeof(*new_structs), GFP_KERNEL);
+	new_tattr = kvcalloc(new_val, sizeof(*new_tattr), GFP_KERNEL);
+	if (!name_copy || !td || !new_names || !new_structs || !new_tattr) {
+		ret = -ENOMEM;
+		goto err_free;
+	}
+
+	td->value = new_val;
+	td->primary = 1;
+	td->attribute = 0;
+	td->bounds = 0;
+
+	memcpy(new_names, db->sym_val_to_name[SYM_TYPES], old_val * sizeof(*new_names));
+	memcpy(new_structs, db->type_val_to_struct, old_val * sizeof(*new_structs));
+	memcpy(new_tattr, db->type_attr_map_array, old_val * sizeof(*new_tattr));
+
+	new_names[old_val] = name_copy;
+	new_structs[old_val] = td;
+
+	ret = p_ebitmap_set_bit(&new_tattr[old_val], new_val - 1, 1);
+	if (ret)
+		goto err_free;
+	if (a1 && a1->value > 0 && a1->value <= old_val) {
+		ret = p_ebitmap_set_bit(&new_tattr[old_val], a1->value - 1, 1);
+		if (ret)
+			goto err_free;
+	} else {
+		a1 = NULL;
+	}
+	if (a2 && a2->value > 0 && a2->value <= old_val) {
+		ret = p_ebitmap_set_bit(&new_tattr[old_val], a2->value - 1, 1);
+		if (ret)
+			goto err_free;
+	} else {
+		a2 = NULL;
+	}
+
+	old_names = db->sym_val_to_name[SYM_TYPES];
+	old_structs = db->type_val_to_struct;
+	old_tattr = db->type_attr_map_array;
+
+	WRITE_ONCE(db->sym_val_to_name[SYM_TYPES], new_names);
+	WRITE_ONCE(db->type_val_to_struct, new_structs);
+	WRITE_ONCE(db->type_attr_map_array, new_tattr);
+	smp_wmb();
+	WRITE_ONCE(db->p_types.nprim, new_val);
+
+	if (a1) {
+		ret = p_ebitmap_set_bit(&db->type_attr_map_array[a1->value - 1], new_val - 1, 1);
+		if (ret)
+			pr_warn("rz_sepolicy: failed linking attr %s -> %s (%d)\n", attr1, name, ret);
+		else
+			rz_sync_constraints(db, new_val, a1->value);
+	}
+	if (a2) {
+		ret = p_ebitmap_set_bit(&db->type_attr_map_array[a2->value - 1], new_val - 1, 1);
+		if (ret)
+			pr_warn("rz_sepolicy: failed linking attr %s -> %s (%d)\n", attr2, name, ret);
+		else
+			rz_sync_constraints(db, new_val, a2->value);
+	}
+	ret = p_ebitmap_set_bit(&role->types, new_val - 1, 1);
+	if (ret)
+		pr_warn("rz_sepolicy: failed linking role %s -> %s (%d)\n", role_name, name, ret);
+
+	ret = p_symtab_insert(&db->p_types, name_copy, td);
+	synchronize_rcu();
+	kvfree(old_names);
+	kvfree(old_structs);
+	kvfree(old_tattr);
+
+	pr_info("rz_sepolicy: added %s %s (val=%u, role=%s, ret=%d)\n",
+		is_domain ? "domain" : "type", name, new_val, role_name, ret);
+	return ret;
+
+err_free:
+	kvfree(new_tattr);
+	kvfree(new_structs);
+	kvfree(new_names);
+	kfree(td);
+	kfree(name_copy);
+	return ret;
+}
+
+static int rz_add_type(struct policydb *db, const char *name,
+		       const char *attr1, const char *attr2)
+{
+	bool is_dom = (attr1 && strcmp(attr1, "domain") == 0) ||
+		      (attr2 && strcmp(attr2, "domain") == 0);
+	return rz_add_type_ex(db, name, attr1, attr2, is_dom);
+}
+
+static int rz_avtab_insert_ordered(struct policydb *db, struct avtab_key *key, u32 data)
+{
+	struct avtab_node *cur, *prev, *newnode;
+	u32 hval;
+
+	if (!db->te_avtab.htable || !db->te_avtab.nslot)
+		return -EINVAL;
+
+	hval = rz_avtab_hash(key, db->te_avtab.mask);
+	for (prev = NULL, cur = db->te_avtab.htable[hval]; cur;
+	     prev = cur, cur = cur->next) {
+		if (key->source_type < cur->key.source_type)
+			break;
+		if (key->source_type == cur->key.source_type &&
+		    key->target_type < cur->key.target_type)
+			break;
+		if (key->source_type == cur->key.source_type &&
+		    key->target_type == cur->key.target_type &&
+		    key->target_class < cur->key.target_class)
+			break;
+		if (key->source_type == cur->key.source_type &&
+		    key->target_type == cur->key.target_type &&
+		    key->target_class == cur->key.target_class &&
+		    key->specified < cur->key.specified)
+			break;
+	}
+
+	newnode = kmem_cache_alloc(*p_avtab_node_cachep, GFP_KERNEL);
+	if (!newnode)
+		return -ENOMEM;
+
+	memset(newnode, 0, sizeof(*newnode));
+	newnode->key = *key;
+	newnode->datum.u.data = data;
+
+	if (prev) {
+		newnode->next = prev->next;
+		smp_wmb();
+		WRITE_ONCE(prev->next, newnode);
+	} else {
+		newnode->next = db->te_avtab.htable[hval];
+		smp_wmb();
+		WRITE_ONCE(db->te_avtab.htable[hval], newnode);
+	}
+	WRITE_ONCE(db->te_avtab.nel, db->te_avtab.nel + 1);
+
+	if (!p_avtab_search_node(&db->te_avtab, key))
+		return -EFAULT;
+	return 1;
+}
+
+static int rz_add_av_rule(struct policydb *db, const char *src,
+			  const char *tgt, const char *cls, const char *perm,
+			  u16 specified, bool clear_bit)
+{
+	struct type_datum *st, *tt;
+	struct class_datum *cd;
+	struct perm_datum *pd;
+	struct avtab_key key;
+	struct avtab_node *node;
+	u32 bit;
+	int ret;
+
+	st = rz_symtab_search(&db->p_types, src);
+	if (!st) {
+		pr_info("rz_sepolicy: skip %s -> %s:%s (%s) src missing\n",
+			src, tgt, cls, perm ? perm : "*");
+		return 0;
+	}
+	if (strcmp(tgt, "self") == 0)
+		tt = st;
+	else
+		tt = rz_symtab_search(&db->p_types, tgt);
+	cd = rz_symtab_search(&db->p_classes, cls);
+	if (!tt || !cd) {
+		pr_info("rz_sepolicy: skip %s -> %s:%s (%s) missing\n",
+			src, tgt, cls, perm ? perm : "*");
+		return 0;
+	}
+	if (cd->permissions.nprim == 0)
+		return 0;
+
+	if (!perm) {
+		bit = (cd->permissions.nprim >= 32) ?
+		      ~0U : ((1U << cd->permissions.nprim) - 1U);
+	} else {
+		pd = rz_symtab_search(&cd->permissions, perm);
+		if (!pd && cd->comdatum)
+			pd = rz_symtab_search(&cd->comdatum->permissions, perm);
+		if (!pd || pd->value == 0 || pd->value > 32)
+			return 0;
+		bit = 1U << (pd->value - 1);
+	}
+
+	key.source_type = (u16)st->value;
+	key.target_type = (u16)tt->value;
+	key.target_class = (u16)cd->value;
+	key.specified = specified;
+
+	node = p_avtab_search_node(&db->te_avtab, &key);
+	if (node) {
+		u32 cur_val = READ_ONCE(node->datum.u.data);
+		u32 nxt_val = clear_bit ? (cur_val & ~bit) : (cur_val | bit);
+		WRITE_ONCE(node->datum.u.data, nxt_val);
+		return 1;
+	}
+
+	ret = rz_avtab_insert_ordered(db, &key, clear_bit ? ~bit : bit);
+	if (ret == -EFAULT)
+		pr_err("rz_sepolicy: SELF-CHECK FAILED for %s -> %s:%s\n", src, tgt, cls);
+	return ret;
+}
+
+static int rz_add_allow_one(struct policydb *db, const char *src,
+			    const char *tgt, const char *cls, const char *perm)
+{
+	return rz_add_av_rule(db, src, tgt, cls, perm, AVTAB_ALLOWED, false);
+}
+
+static int rz_add_trans_rule(struct policydb *db, const char *src,
+			     const char *tgt, const char *cls, const char *new_type)
+{
+	struct type_datum *st, *tt, *nt;
+	struct class_datum *cd;
+	struct avtab_key key;
+	struct avtab_node *node;
+
+	st = rz_symtab_search(&db->p_types, src);
+	tt = (strcmp(tgt, "self") == 0) ? st : rz_symtab_search(&db->p_types, tgt);
+	cd = rz_symtab_search(&db->p_classes, cls);
+	nt = rz_symtab_search(&db->p_types, new_type);
+	if (!st || !tt || !cd || !nt)
+		return 0;
+
+	key.source_type = (u16)st->value;
+	key.target_type = (u16)tt->value;
+	key.target_class = (u16)cd->value;
+	key.specified = AVTAB_TRANSITION;
+
+	node = p_avtab_search_node(&db->te_avtab, &key);
+	if (node) {
+		WRITE_ONCE(node->datum.u.data, (u32)nt->value);
+		return 1;
+	}
+	return rz_avtab_insert_ordered(db, &key, (u32)nt->value);
+}
+
+static int rz_set_permissive(struct policydb *db, const char *type_name)
+{
+	struct type_datum *td = rz_symtab_search(&db->p_types, type_name);
+
+	if (!td || td->value == 0 || td->value > db->p_types.nprim)
+		return 0;
+	return p_ebitmap_set_bit(&db->permissive_map, td->value - 1, 1) == 0 ? 1 : 0;
+}
+
+static int rz_apply_extra_file(struct policydb *db, const char *path)
+{
+	struct file *f;
+	char *buf, *p, *line;
+	loff_t pos = 0;
+	ssize_t n;
+	int extra = 0;
+
+	if (!path || !path[0] || !p_filp_open || !p_filp_close || !p_kernel_read)
+		return 0;
+
+	f = p_filp_open(path, O_RDONLY, 0);
+	if (IS_ERR(f))
+		return 0;
+
+	buf = vzalloc(RZ_MAX_RULES_FILE + 1);
+	if (!buf) {
+		p_filp_close(f, NULL);
+		return -ENOMEM;
+	}
+
+	n = p_kernel_read(f, buf, RZ_MAX_RULES_FILE, &pos);
+	p_filp_close(f, NULL);
+	if (n <= 0) {
+		vfree(buf);
+		return 0;
+	}
+	if (n == RZ_MAX_RULES_FILE)
+		pr_warn("rz_sepolicy: extra rules file %s reached %d bytes limit (may truncate)\n",
+			path, RZ_MAX_RULES_FILE);
+	buf[n] = '\0';
+
+	p = buf;
+	while ((line = strsep(&p, "\n")) != NULL) {
+		char *toks[5];
+		int tc = 0;
+		char *q = strim(line);
+
+		if (!q[0] || q[0] == '#')
+			continue;
+
+		while (tc < 5) {
+			char *t;
+			q = skip_spaces(q);
+			if (!q[0])
+				break;
+			t = q;
+			while (q[0] && q[0] != ' ' && q[0] != '\t')
+				q++;
+			if (q[0])
+				*q++ = '\0';
+			toks[tc++] = t;
+		}
+
+		if (tc >= 2 && strcmp(toks[0], "type") == 0) {
+			const char *a1 = (tc >= 3) ? toks[2] : NULL;
+			const char *a2 = (tc >= 4) ? toks[3] : NULL;
+			if (rz_add_type(db, toks[1], a1, a2) == 0)
+				extra++;
+		} else if (tc >= 3 && strcmp(toks[0], "typeattribute") == 0) {
+			if (rz_add_type_attr(db, toks[1], toks[2]) == 0)
+				extra++;
+		} else if (tc >= 2 && strcmp(toks[0], "permissive") == 0) {
+			extra += rz_set_permissive(db, toks[1]);
+		} else if (tc == 5 && strcmp(toks[0], "type_transition") == 0) {
+			int r = rz_add_trans_rule(db, toks[1], toks[2], toks[3], toks[4]);
+			if (r < 0) {
+				vfree(buf);
+				return r;
+			}
+			if (r > 0)
+				extra++;
+		} else if (tc == 5 && (strcmp(toks[0], "allow") == 0 ||
+				       strcmp(toks[0], "auditallow") == 0 ||
+				       strcmp(toks[0], "dontaudit") == 0)) {
+			const char *perm = (strcmp(toks[4], "*") == 0) ? NULL : toks[4];
+			u16 spec = AVTAB_ALLOWED;
+			bool clr = false;
+			int r;
+
+			if (strcmp(toks[0], "auditallow") == 0) {
+				spec = AVTAB_AUDITALLOW;
+			} else if (strcmp(toks[0], "dontaudit") == 0) {
+				spec = AVTAB_AUDITDENY;
+				clr = true;
+			}
+			r = rz_add_av_rule(db, toks[1], toks[2], toks[3], perm, spec, clr);
+			if (r < 0) {
+				vfree(buf);
+				return r;
+			}
+			if (r > 0)
+				extra++;
+		}
+	}
+
+	vfree(buf);
+	pr_info("rz_sepolicy: extra rules from %s applied=%d\n", path, extra);
+	return extra;
+}
+
+struct rz_rule {
+	const char *src;
+	const char *tgt;
+	const char *cls;
+	const char *perm;
+};
+
+static const struct rz_rule rz_rules[] = {
+	/* --- 1. shell -> rs_core 最小切换桥（不污染普通 adb shell） --- */
+	{ "shell", "shell",   "process", "setexec" },
+	{ "shell", "shell",   "process", "setcurrent" },
+	{ "shell", "rs_core", "process", "transition" },
+	{ "shell", "rs_core", "process", "dyntransition" },
+	{ "shell", "rs_core", "process", "siginh" },
+	{ "shell", "rs_core", "process", "rlimitinh" },
+	{ "shell", "rs_core", "process", "noatsecure" },
+	{ "shell", "rs_core", "process", "sigchld" },
+	{ "shell", "rs_core", "process", "signal" },
+	{ "shell", "rs_core", "process", "sigkill" },
+	{ "shell", "rs_core", "fd",      "use" },
+	{ "shell", "rs_core", "fifo_file",          NULL },
+	{ "shell", "rs_core", "unix_stream_socket", NULL },
+	{ "shell", "rs_core", "unix_dgram_socket",  NULL },
+
+	/* --- 2. 专属高兼容守护域 rs_core（类 KernelSU u:r:ksu:s0，保持 Enforcing=1） --- */
+	{ "rs_core", "rs_core",                "process",            NULL },
+	{ "rs_core", "rs_core",                "capability",         NULL },
+	{ "rs_core", "rs_core",                "capability2",        NULL },
+	{ "rs_core", "rs_core",                "tcp_socket",         NULL },
+	{ "rs_core", "rs_core",                "udp_socket",         NULL },
+	{ "rs_core", "rs_core",                "rawip_socket",       NULL },
+	{ "rs_core", "rs_core",                "unix_stream_socket", NULL },
+	{ "rs_core", "rs_core",                "unix_dgram_socket",  NULL },
+	{ "rs_core", "rs_core",                "netlink_route_socket", NULL },
+	{ "rs_core", "rs_core",                "netlink_kobject_uevent_socket", NULL },
+	{ "rs_core", "rs_core",                "netlink_selinux_socket", NULL },
+	{ "rs_core", "rs_core",                "memfd_file",         NULL },
+	{ "rs_core", "rs_core",                "fifo_file",          NULL },
+	{ "rs_core", "domain",                 "process",            NULL },
+	{ "rs_core", "domain",                 "process2",           NULL },
+	{ "rs_core", "domain",                 "fd",                 "use" },
+	{ "rs_core", "domain",                 "binder",             NULL },
+	{ "rs_core", "domain",                 "unix_stream_socket", NULL },
+	{ "rs_core", "domain",                 "unix_dgram_socket",  NULL },
+	{ "rs_core", "domain",                 "fifo_file",          NULL },
+	{ "rs_core", "domain",                 "memfd_file",         NULL },
+	{ "rs_core", "domain",                 "dir",                NULL },
+	{ "rs_core", "domain",                 "file",               NULL },
+	{ "rs_core", "domain",                 "lnk_file",           NULL },
+	{ "rs_core", "shell",                  "fd",                 "use" },
+	{ "rs_core", "shell",                  "fifo_file",          NULL },
+	{ "rs_core", "shell",                  "unix_stream_socket", NULL },
+	{ "rs_core", "shell",                  "unix_dgram_socket",  NULL },
+	{ "rs_core", "shell",                  "process",            "sigchld" },
+	{ "rs_core", "shell_exec",             "file",               "entrypoint" },
+	{ "rs_core", "exec_type",              "file",               "entrypoint" },
+	{ "rs_core", "toolbox_exec",           "file",               "entrypoint" },
+	{ "rs_core", "system_file",            "file",               "entrypoint" },
+	{ "rs_core", "adb_data_file",          "file",               "entrypoint" },
+	{ "rs_core", "shell_data_file",        "file",               "entrypoint" },
+	{ "rs_core", "file_type",              "dir",                NULL },
+	{ "rs_core", "file_type",              "file",               NULL },
+	{ "rs_core", "file_type",              "lnk_file",           NULL },
+	{ "rs_core", "file_type",              "sock_file",          NULL },
+	{ "rs_core", "file_type",              "fifo_file",          NULL },
+	{ "rs_core", "dev_type",               "dir",                NULL },
+	{ "rs_core", "dev_type",               "file",               NULL },
+	{ "rs_core", "dev_type",               "lnk_file",           NULL },
+	{ "rs_core", "dev_type",               "sock_file",          NULL },
+	{ "rs_core", "dev_type",               "fifo_file",          NULL },
+	{ "rs_core", "dev_type",               "chr_file",           NULL },
+	{ "rs_core", "devpts",                 "chr_file",           NULL },
+	{ "rs_core", "dev_type",               "blk_file",           NULL },
+	{ "rs_core", "fs_type",                "dir",                NULL },
+	{ "rs_core", "fs_type",                "file",               NULL },
+	{ "rs_core", "fs_type",                "lnk_file",           NULL },
+	{ "rs_core", "fs_type",                "filesystem",         NULL },
+	{ "rs_core", "proc_type",              "dir",                NULL },
+	{ "rs_core", "proc_type",              "file",               NULL },
+	{ "rs_core", "proc_type",              "lnk_file",           NULL },
+	{ "rs_core", "sysfs_type",             "dir",                NULL },
+	{ "rs_core", "sysfs_type",             "file",               NULL },
+	{ "rs_core", "sysfs_type",             "lnk_file",           NULL },
+	{ "rs_core", "cgroup",                 "dir",                NULL },
+	{ "rs_core", "cgroup",                 "file",               NULL },
+	{ "rs_core", "cgroup",                 "lnk_file",           NULL },
+	{ "rs_core", "selinuxfs",              "dir",                NULL },
+	{ "rs_core", "selinuxfs",              "file",               NULL },
+	{ "rs_core", "kernel",                 "security",           "compute_av" },
+	{ "rs_core", "kernel",                 "security",           "check_context" },
+	{ "rs_core", "kernel",                 "security",           "compute_create" },
+	{ "rs_core", "kernel",                 "security",           "compute_member" },
+	{ "rs_core", "kernel",                 "security",           "compute_relabel" },
+	{ "rs_core", "kernel",                 "security",           "compute_user" },
+	{ "rs_core", "kernel",                 "security",           "validate_trans" },
+	{ "rs_core", "property_type",          "property_service",   "set" },
+	{ "rs_core", "property_type",          "file",               "read" },
+	{ "rs_core", "property_type",          "file",               "open" },
+	{ "rs_core", "property_type",          "file",               "getattr" },
+	{ "rs_core", "property_type",          "file",               "map" },
+	{ "rs_core", "service_manager_type",   "service_manager",    NULL },
+	{ "rs_core", "hwservice_manager_type", "hwservice_manager",  NULL },
+	{ "rs_core", "vndservice_manager_type","service_manager",    NULL },
+	{ "rs_core", "tmpfs",                  "dir",                NULL },
+	{ "rs_core", "tmpfs",                  "file",               NULL },
+	{ "rs_core", "tmpfs",                  "lnk_file",           NULL },
+	{ "rs_core", "tmpfs",                  "sock_file",          NULL },
+	{ "rs_core", "keystore_data_file",     "dir",                NULL },
+	{ "rs_core", "keystore_data_file",     "file",               NULL },
+	{ "rs_core", "keystore_data_file",     "sock_file",          NULL },
+	{ "rs_core", "keystore_data_file",     "lnk_file",           NULL },
+	{ "rs_core", "adb_data_file",          "dir",                NULL },
+	{ "rs_core", "adb_data_file",          "file",               NULL },
+	{ "rs_core", "adb_data_file",          "sock_file",          NULL },
+	{ "rs_core", "adb_data_file",          "lnk_file",           NULL },
+
+	/* --- 3. 系统域 <-> rs_core / NyaZygisk 基础通信规则 --- */
+	{ "domain",        "rs_core",            "fd",                 "use" },
+	{ "domain",        "rs_core",            "binder",             "call" },
+	{ "domain",        "rs_core",            "binder",             "transfer" },
+	{ "domain",        "rs_core",            "unix_stream_socket", "connectto" },
+	{ "domain",        "rs_core",            "fifo_file",          NULL },
+	{ "zygote",        "rs_core",            "unix_stream_socket", NULL },
+	{ "zygote",        "rs_core",            "unix_dgram_socket",  NULL },
+	{ "zygote",        "rs_core",            "memfd_file",         NULL },
+	{ "zygote",        "rs_core",            "dir",                "search" },
+	{ "zygote",        "rs_core",            "file",               "read" },
+	{ "zygote",        "rs_core",            "lnk_file",           "read" },
+	{ "system_server", "rs_core",            "unix_stream_socket", NULL },
+	{ "system_server", "rs_core",            "unix_dgram_socket",  NULL },
+	{ "system_server", "rs_core",            "memfd_file",         NULL },
+	{ "system_server", "rs_core",            "binder",             NULL },
+	{ "artd",          "rs_core",            "unix_stream_socket", NULL },
+	{ "artd",          "rs_core",            "memfd_file",         NULL },
+	{ "installd",      "rs_core",            "unix_stream_socket", NULL },
+	{ "installd",      "rs_core",            "memfd_file",         NULL },
+	{ "init",          "rs_core",            "unix_stream_socket", NULL },
+	{ "init",          "rs_core",            "unix_dgram_socket",  NULL },
+	{ "keystore",      "rs_core",            "unix_stream_socket", NULL },
+	{ "keystore",      "rs_core",            "unix_dgram_socket",  NULL },
+	{ "keystore",      "rs_core",            "binder",             NULL },
+
+	/* --- 4. Zygote / SystemServer / Artd / Installd / Init / Keystore 运行 NyaZygisk 所需固定权限 --- */
+	{ "zygote",        "zygote",             "unix_stream_socket", "connectto" },
+	{ "system_server", "zygote",             "unix_stream_socket", "connectto" },
+	{ "zygote",        "zygisk_file",        "sock_file",          "read" },
+	{ "zygote",        "zygisk_file",        "sock_file",          "write" },
+	{ "zygote",        "unlabeled",          "file",               "read" },
+	{ "zygote",        "unlabeled",          "file",               "open" },
+	{ "zygote",        "zygote",             "capability",         "sys_chroot" },
+	{ "zygote",        "zygote",             "process",            "execmem" },
+	{ "zygote",        "adb_data_file",      "dir",                NULL },
+	{ "zygote",        "adb_data_file",      "file",               NULL },
+	{ "zygote",        "proc",               "file",               "read" },
+	{ "zygote",        "proc",               "file",               "open" },
+	{ "zygote",        "tmpfs",              "file",               NULL },
+	{ "zygote",        "appdomain_tmpfs",    "file",               NULL },
+	{ "zygote",        "system_lib_file",    "file",               "execmod" },
+	{ "system_server", "system_server",      "process",            "execmem" },
+	{ "system_server", "system_server",      "memfd_file",         NULL },
+	{ "system_server", "system_server_tmpfs","file",               NULL },
+	{ "system_server", "tmpfs",              "file",               NULL },
+	{ "system_server", "adb_data_file",      "dir",                "search" },
+	{ "system_server", "adb_data_file",      "dir",                "read" },
+	{ "system_server", "adb_data_file",      "dir",                "open" },
+	{ "system_server", "adb_data_file",      "dir",                "getattr" },
+	{ "system_server", "adb_data_file",      "file",               "read" },
+	{ "system_server", "adb_data_file",      "file",               "open" },
+	{ "system_server", "adb_data_file",      "file",               "getattr" },
+	{ "system_server", "adb_data_file",      "file",               "map" },
+	{ "system_server", "serial_service",     "service_manager",    "find" },
+	{ "init",          "init",               "unix_dgram_socket",  "sendto" },
+	{ "init",          "system_lib_file",    "file",               "read" },
+	{ "init",          "system_lib_file",    "file",               "open" },
+	{ "init",          "system_lib_file",    "file",               "getattr" },
+	{ "init",          "system_lib_file",    "file",               "map" },
+	{ "init",          "system_lib_file",    "file",               "execute" },
+	{ "artd",          "zygote",             "unix_stream_socket", "connectto" },
+	{ "artd",          "tmpfs",              "file",               NULL },
+	{ "artd",          "system_file",        "file",               "read" },
+	{ "artd",          "system_file",        "file",               "open" },
+	{ "artd",          "system_file",        "file",               "getattr" },
+	{ "artd",          "system_file",        "file",               "map" },
+	{ "artd",          "system_file",        "file",               "execute" },
+	{ "artd",          "adb_data_file",      "dir",                "search" },
+	{ "artd",          "adb_data_file",      "file",               "read" },
+	{ "artd",          "adb_data_file",      "file",               "open" },
+	{ "artd",          "adb_data_file",      "file",               "getattr" },
+	{ "artd",          "artd",               "process",            "execmem" },
+	{ "artd",          "dex2oat",            "process2",           "nosuid_transition" },
+	{ "installd",      "zygote",             "unix_stream_socket", "connectto" },
+	{ "installd",      "tmpfs",              "file",               NULL },
+	{ "installd",      "system_file",        "file",               "read" },
+	{ "installd",      "system_file",        "file",               "open" },
+	{ "installd",      "system_file",        "file",               "getattr" },
+	{ "installd",      "system_file",        "file",               "map" },
+	{ "installd",      "system_file",        "file",               "execute" },
+	{ "installd",      "adb_data_file",      "dir",                "search" },
+	{ "installd",      "adb_data_file",      "file",               "read" },
+	{ "installd",      "adb_data_file",      "file",               "open" },
+	{ "installd",      "adb_data_file",      "file",               "getattr" },
+	{ "installd",      "installd",           "process",            "execmem" },
+	{ "installd",      "dex2oat",            "process2",           "nosuid_transition" },
+	{ "keystore",      "adb_data_file",      "dir",                "search" },
+	{ "keystore",      "adb_data_file",      "file",               "read" },
+	{ "keystore",      "adb_data_file",      "file",               "open" },
+	{ "keystore",      "adb_data_file",      "file",               "getattr" },
+	{ "keystore",      "hal_keymint_service","service_manager",    "find" },
+};
+
+static void rz_flush_avc(struct selinux_policy *pol)
+{
+	u32 seqno = pol->latest_granting;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+	p_avc_ss_reset(seqno);
+#else
+	p_avc_ss_reset(p_selinux_state->avc, seqno);
+#endif
+}
+
+static int __init rz_sepolicy_init(void)
+{
+	struct selinux_policy *pol;
+	struct policydb *db;
+	int i, ret = 0, applied = 0, extra = 0;
+	bool modified = false;
+	g_constraints_updated = 0;
+
+	ret = rz_resolve_symbols();
+	if (ret)
+		return ret;
+
+	mutex_lock(&p_selinux_state->policy_mutex);
+	pol = rcu_dereference_protected(p_selinux_state->policy,
+					lockdep_is_held(&p_selinux_state->policy_mutex));
+	if (!pol) {
+		mutex_unlock(&p_selinux_state->policy_mutex);
+		return -ENODEV;
+	}
+	db = &pol->policydb;
+
+	ret = rz_add_type_ex(db, "zygisk_file", "file_type", "mlstrustedobject", false);
+	if (ret)
+		goto out_unlock;
+	modified = true;
+
+	ret = rz_add_type_ex(db, "rs_core", "domain", "mlstrustedsubject", true);
+	if (ret)
+		goto out_unlock;
+	rz_add_type_attr(db, "rs_core", "mlstrustedobject");
+
+	for (i = 0; i < ARRAY_SIZE(rz_rules); i++) {
+		ret = rz_add_allow_one(db, rz_rules[i].src, rz_rules[i].tgt,
+				       rz_rules[i].cls, rz_rules[i].perm);
+		if (ret < 0)
+			goto out_unlock;
+		if (ret > 0)
+			applied++;
+	}
+
+	if (rules_file && rules_file[0]) {
+		extra = rz_apply_extra_file(db, rules_file);
+		if (extra < 0) {
+			ret = extra;
+			goto out_unlock;
+		}
+	}
+
+	ret = 0;
+out_unlock:
+	if (modified)
+		rz_flush_avc(pol);
+	mutex_unlock(&p_selinux_state->policy_mutex);
+
+	if (ret == 0)
+		pr_info("rz_sepolicy: done! base=%d extra=%d cstr=%d enforcing=%d\n",
+			applied, extra, g_constraints_updated, p_selinux_state->enforcing);
+	else
+		pr_err("rz_sepolicy: aborted with ret=%d (applied=%d)\n", ret, applied);
+	return ret;
+}
+
+static void __exit rz_sepolicy_exit(void)
+{
+	pr_info("rz_sepolicy: unloaded\n");
+}
+
+module_init(rz_sepolicy_init);
+module_exit(rz_sepolicy_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("rz-port");
+MODULE_DESCRIPTION("Silent GKI 5.10-6.18 policydb patcher with rs_core domain & rules_file");
