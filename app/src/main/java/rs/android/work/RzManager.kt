@@ -1,6 +1,11 @@
 package rs.android.work
 
+import android.content.ContentValues
 import android.content.Context
+import android.provider.MediaStore
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.os.Build
@@ -90,6 +95,13 @@ data class InstallResult(
     val modName: String = ""
 )
 
+data class DiagExportResult(
+    val ok: Boolean,
+    val displayPath: String = "",
+    val shareUri: Uri? = null,
+    val error: String = ""
+)
+
 object RzManager {
     private const val PREF_NAME = "rs_prefs"
     private const val KEY_PAYLOAD_NAME = "payload_dir_name"
@@ -120,7 +132,8 @@ object RzManager {
             "RS_HIDE_ZW=${if (getHideZw(context)) 1 else 0} " +
             "RS_HIDE_UIDS=${if (getHideUids(context)) 1 else 0} " +
             "RS_SPOOF_STAT=${if (getSpoofStat(context)) 1 else 0} " +
-            "RS_SE_MODE=${RootShell.shQuote(getSeMode(context))} "
+            "RS_SE_MODE=${RootShell.shQuote(getSeMode(context))} " +
+            "RS_TRACE_LOG=${if (getTraceLogEnabled(context)) 1 else 0} "
 
     private fun ctlCmd(context: Context, args: String): String =
         "${ctlEnvPrefix(context)}sh ${RootShell.shQuote("${getPayloadDir(context)}/scripts/rz_ctl.sh")} $args"
@@ -132,6 +145,7 @@ object RzManager {
     private const val KEY_HIDE_ZW = "rs_hide_zw"
     private const val KEY_HIDE_UIDS = "rs_hide_uids"
     private const val KEY_SPOOF_STAT = "rs_spoof_stat"
+    private const val KEY_TRACE_LOG = "rs_trace_log"
     private const val KEY_VERIFIED_KMI_UNAME = "verified_kmi_uname"
     private const val KEY_VERIFIED_KMI_VAL = "verified_kmi_val"
     private val MOD_ID_REGEX = Regex("^[A-Za-z0-9._-]+$")
@@ -229,6 +243,47 @@ object RzManager {
 
     fun setSpoofStat(context: Context, value: Boolean) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_SPOOF_STAT, value).apply()
+    }
+
+    fun getTraceLogEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getBoolean(KEY_TRACE_LOG, true)
+
+    fun setTraceLogEnabled(context: Context, value: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_TRACE_LOG, value).apply()
+    }
+
+    fun appendAppTrace(context: Context, msg: String) {
+        if (!getTraceLogEnabled(context)) return
+        runCatching {
+            val logFile = File(context.filesDir, "rs_trace.log")
+            val prevFile = File(context.filesDir, "rs_trace.prev.log")
+            if (logFile.isFile && logFile.length() > 128 * 1024L) {
+                logFile.renameTo(prevFile)
+            }
+            val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+            val line = "[$ts] [APP] $msg\n"
+            FileOutputStream(logFile, true).use { fos ->
+                fos.write(line.toByteArray(Charsets.UTF_8))
+                fos.flush()
+                fos.fd.sync()
+            }
+        }
+    }
+
+    fun readAppTraceTail(context: Context, maxLines: Int = 60): String {
+        return runCatching {
+            val logFile = File(context.filesDir, "rs_trace.log")
+            if (!logFile.isFile) return@runCatching "(暂无)"
+            val lines = logFile.readLines(Charsets.UTF_8)
+            if (lines.isEmpty()) "(暂无)" else lines.takeLast(maxLines).joinToString("\n")
+        }.getOrDefault("(读取失败)")
+    }
+
+    fun clearAppTrace(context: Context) {
+        runCatching {
+            File(context.filesDir, "rs_trace.log").delete()
+            File(context.filesDir, "rs_trace.prev.log").delete()
+        }
     }
 
     fun pushCtlOnly(context: Context): CmdResult {
@@ -435,6 +490,14 @@ object RzManager {
 
     fun startCore(context: Context, onProgress: (String) -> Unit): CmdResult {
         val (spec, err) = resolveKernelSpec(context)
+        if (spec != null) {
+            appendAppTrace(
+                context,
+                "startCore uname=${spec.unameR} cands=${spec.candidates} core=${getCoreMode(context)} vfs=${getVfsMode(context)} se=${getSeMode(context)} xp=${getXpHide(context)} zw=${getHideZw(context)} huid=${getHideUids(context)} stat=${getSpoofStat(context)}"
+            )
+        } else {
+            appendAppTrace(context, "startCore kernel_probe_failed: ${err?.stderr ?: ""}")
+        }
         if (spec == null) return err ?: CmdResult(-1, "", "内核识别失败")
         val push = pushFullPayloadInternal(context, spec.candidates.first(), spec.unameR, onProgress)
         if (push.code != 0) return push
@@ -459,6 +522,7 @@ object RzManager {
     }
 
     fun softReboot(context: Context): CmdResult {
+        appendAppTrace(context, "softReboot triggered core=${getCoreMode(context)} vfs=${getVfsMode(context)} se=${getSeMode(context)} xp=${getXpHide(context)}")
         val (spec, err) = resolveKernelSpec(context)
         if (spec == null) return err ?: CmdResult(-1, "", "内核识别失败")
         val push = pushFullPayloadInternal(context, spec.candidates.first(), spec.unameR) {}
@@ -885,16 +949,90 @@ object RzManager {
         )
     }
 
+    fun setTraceLogRemote(context: Context, enabled: Boolean): CmdResult {
+        setTraceLogEnabled(context, enabled)
+        val p = pushCtlOnly(context)
+        if (p.code != 0) return p
+        return RootShell.exec(ctlCmd(context, "set_trace_enabled ${if (enabled) 1 else 0}"), 10000L)
+    }
+
     fun clearLogs(context: Context): CmdResult {
+        clearAppTrace(context)
         val p = pushCtlOnly(context)
         if (p.code != 0) return p
         return RootShell.exec(ctlCmd(context, "clear_logs"), 10000L)
     }
 
     fun fetchLogs(context: Context): String {
+        val appTail = readAppTraceTail(context, 25)
+        if (RootShell.activeSuPath == null) {
+            return "=== App 本地黑匣子 (未连接 SU) ===\n$appTail"
+        }
         val p = pushCtlOnly(context)
-        if (p.code != 0) return "推送控制脚本失败: ${p.stderr}"
+        if (p.code != 0) return "=== App 本地黑匣子 ===\n$appTail\n\n推送控制脚本失败: ${p.stderr}"
         val res = RootShell.exec(ctlCmd(context, "logs"))
-        return (res.stdout + if (res.stderr.isNotBlank()) "\n[stderr]\n${res.stderr}" else "").trim()
+        val body = (res.stdout + if (res.stderr.isNotBlank()) "\n[stderr]\n${res.stderr}" else "").trim()
+        return "$body\n\n=== App 本地黑匣子 (末 25 行) ===\n$appTail"
+    }
+
+    fun exportDiagReport(context: Context): DiagExportResult {
+        return runCatching {
+            val appVer = runCatching {
+                context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: ""
+            }.getOrDefault("")
+            val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val model = (Build.MODEL ?: "device").replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val fileName = "ModulesToolbox_diag_${model}_${ts}.md"
+            val appHeader = buildString {
+                appendLine("# App 侧状态")
+                appendLine("- 应用版本: $appVer (Android ${Build.VERSION.RELEASE} / SDK ${Build.VERSION.SDK_INT})")
+                appendLine("- 开关: core=${getCoreMode(context)} vfs=${getVfsMode(context)} se=${getSeMode(context)} xp_hide=${getXpHide(context)} hide_zw=${getHideZw(context)} hide_uids=${getHideUids(context)} spoof_stat=${getSpoofStat(context)} auto_scripts=${getAutoModScripts(context)} trace=${getTraceLogEnabled(context)}")
+                appendLine("- SU 路径: ${RootShell.activeSuPath ?: "(none)"}")
+                appendLine()
+                appendLine("## App 本地黑匣子 (rs_trace.log)")
+                appendLine("```text")
+                appendLine(readAppTraceTail(context, 80))
+                appendLine("```")
+                appendLine()
+            }
+            val rootPart = if (RootShell.activeSuPath != null) {
+                val p = pushCtlOnly(context)
+                if (p.code == 0) {
+                    val r = RootShell.exec(ctlCmd(context, "diag_report"), 30000L)
+                    (r.stdout + if (r.stderr.isNotBlank()) "\n[stderr]\n${r.stderr}" else "").trim()
+                } else {
+                    "推送控制脚本失败: ${p.stderr}"
+                }
+            } else {
+                "(未连接 SU，仅导出 App 侧本地黑匣子)"
+            }
+            val fullText = if (rootPart.startsWith("# Modules Toolbox")) {
+                "$rootPart\n\n$appHeader"
+            } else {
+                "$appHeader\n$rootPart"
+            }
+            val bytes = fullText.toByteArray(Charsets.UTF_8)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val cv = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, "text/markdown")
+                    put(MediaStore.Downloads.RELATIVE_PATH, "Download")
+                }
+                val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)
+                    ?: return@runCatching DiagExportResult(false, error = "创建 Download 文件失败")
+                context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    ?: return@runCatching DiagExportResult(false, error = "写入 Download 文件失败")
+                DiagExportResult(true, "/sdcard/Download/$fileName", uri)
+            } else {
+                val dst = "/sdcard/Download/$fileName"
+                val pr = RootShell.pushStream(ByteArrayInputStream(bytes), dst, "0644")
+                if (pr.code == 0) {
+                    DiagExportResult(true, dst, null)
+                } else {
+                    DiagExportResult(false, error = pr.stderr.ifBlank { "写入失败" })
+                }
+            }
+        }.getOrElse { DiagExportResult(false, error = it.message ?: "导出异常") }
     }
 }

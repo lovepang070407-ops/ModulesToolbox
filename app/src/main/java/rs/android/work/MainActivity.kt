@@ -1,5 +1,7 @@
 package rs.android.work
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -115,6 +117,8 @@ fun ModulesToolboxApp() {
     var hideZw by remember { mutableStateOf(RzManager.getHideZw(context)) }
     var hideUids by remember { mutableStateOf(RzManager.getHideUids(context)) }
     var spoofStat by remember { mutableStateOf(RzManager.getSpoofStat(context)) }
+    var traceLogEnabled by remember { mutableStateOf(RzManager.getTraceLogEnabled(context)) }
+    var exportDialog by remember { mutableStateOf<Pair<String, Uri?>?>(null) }
 
     var showSoftRebootConfirm by remember { mutableStateOf(false) }
     var showStopConfirm by remember { mutableStateOf(false) }
@@ -280,6 +284,9 @@ fun ModulesToolboxApp() {
                 suOk = true
                 suPath = res.suPath ?: ""
                 suMessage = res.detail
+                withContext(Dispatchers.IO) {
+                    RzManager.appendAppTrace(context, "SU OK path=${res.suPath} model=${android.os.Build.MODEL} sdk=${android.os.Build.VERSION.SDK_INT} detail=${res.detail}")
+                }
                 refreshAll(alsoModules = true)
             } else {
                 suOk = false
@@ -328,6 +335,42 @@ fun ModulesToolboxApp() {
             onClose = { installUi = null }
         )
         return
+    }
+
+    exportDialog?.let { (savedPath, shareUri) ->
+        val isZhExp = Locale.getDefault().language == "zh"
+        AlertDialog(
+            onDismissRequest = { exportDialog = null },
+            title = { Text(if (isZhExp) "诊断报告已导出" else "Report Exported") },
+            text = {
+                Text(
+                    if (isZhExp) "已保存到：\n$savedPath\n\n可直接发到 QQ 群或反馈给开发者（已排除序列号/密钥等隐私）。"
+                    else "Saved to:\n$savedPath\n\nReady to share (private keys & serials excluded)."
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { exportDialog = null }) { Text(stringResource(R.string.close)) }
+            },
+            confirmButton = {
+                if (shareUri != null) {
+                    Button(onClick = {
+                        exportDialog = null
+                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/markdown"
+                            putExtra(Intent.EXTRA_STREAM, shareUri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        runCatching {
+                            context.startActivity(
+                                Intent.createChooser(shareIntent, if (isZhExp) "分享诊断报告" else "Share Report")
+                            )
+                        }
+                    }) { Text(if (isZhExp) "分享" else "Share") }
+                } else {
+                    Button(onClick = { exportDialog = null }) { Text(stringResource(R.string.ok)) }
+                }
+            }
+        )
     }
 
     outputDialog?.let { (title, content) ->
@@ -635,10 +678,8 @@ fun ModulesToolboxApp() {
                     selected = currentTab == 4,
                     onClick = {
                         currentTab = 4
-                        if (suOk) {
-                            refreshAll()
-                            scope.launch { logsText = withContext(Dispatchers.IO) { RzManager.fetchLogs(context) } }
-                        }
+                        if (suOk) refreshAll()
+                        scope.launch { logsText = withContext(Dispatchers.IO) { RzManager.fetchLogs(context) } }
                     },
                     icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
                     label = { Text(stringResource(R.string.tab_settings), maxLines = 1, softWrap = false) }
@@ -977,6 +1018,7 @@ fun ModulesToolboxApp() {
                     settingsDirty = settingsDirty && rzStatus?.monitorRunning == true,
                     pid1BridgeActive = (rzStatus?.pid1Bridge ?: 0) > 0,
                     autoModScripts = autoModScripts,
+                    traceLogEnabled = traceLogEnabled,
                     logsText = logsText,
                     onSoftReboot = { if (!isBusy) showSoftRebootConfirm = true },
                     onChangeCoreMode = { m ->
@@ -1011,6 +1053,33 @@ fun ModulesToolboxApp() {
                     onChangeSu = {
                         manualSuReason = context.getString(R.string.su_change_reason)
                         showManualSuDialog = true
+                    },
+                    onToggleTraceLog = { enabled ->
+                        traceLogEnabled = enabled
+                        if (!suOk) {
+                            RzManager.setTraceLogEnabled(context, enabled)
+                        } else {
+                            scope.launch {
+                                withContext(Dispatchers.IO) { RzManager.setTraceLogRemote(context, enabled) }
+                            }
+                        }
+                    },
+                    onExportReport = {
+                        if (isBusy) return@SettingsTab
+                        val isZhCur = Locale.getDefault().language == "zh"
+                        scope.launch {
+                            busyText = if (isZhCur) "正在生成诊断报告..." else "Exporting report..."
+                            val er = try {
+                                withContext(Dispatchers.IO) { RzManager.exportDiagReport(context) }
+                            } finally {
+                                busyText = null
+                            }
+                            if (er.ok) {
+                                exportDialog = er.displayPath to er.shareUri
+                            } else {
+                                outputDialog = (if (isZhCur) "导出失败" else "Export Failed") to er.error
+                            }
+                        }
                     },
                     onClearLogs = {
                         scope.launch {
@@ -1466,6 +1535,7 @@ private fun BadgePill(text: String, bg: Color, fg: Color, onClick: (() -> Unit)?
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+@Suppress("UNUSED_PARAMETER")
 private fun SettingsTab(
     suOk: Boolean,
     suPath: String,
@@ -1474,11 +1544,14 @@ private fun SettingsTab(
     settingsDirty: Boolean,
     pid1BridgeActive: Boolean,
     autoModScripts: Boolean,
+    traceLogEnabled: Boolean,
     logsText: String,
     onSoftReboot: () -> Unit,
     onChangeCoreMode: (String) -> Unit,
     onChangeVfsMode: (String) -> Unit,
     onToggleAutoModScripts: (Boolean) -> Unit,
+    onToggleTraceLog: (Boolean) -> Unit,
+    onExportReport: () -> Unit,
     onChangeSu: () -> Unit,
     onClearLogs: () -> Unit,
     onRefreshLogs: () -> Unit,
@@ -1556,14 +1629,39 @@ private fun SettingsTab(
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.settings_logs_title), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                Row {
-                    TextButton(onClick = onClearLogs, enabled = suOk) {
-                        Text(if (isZh) "清空" else "Clear")
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    TextButton(onClick = onExportReport, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                        Text(if (isZh) "导出报告" else "Export", fontSize = 12.sp)
                     }
-                    TextButton(onClick = onCopyLogs, enabled = logsText.isNotBlank()) { Text(stringResource(R.string.copy)) }
-                    TextButton(onClick = onRefreshLogs, enabled = suOk) { Text(stringResource(R.string.btn_refresh_logs)) }
+                    TextButton(onClick = onClearLogs, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                        Text(if (isZh) "清空" else "Clear", fontSize = 12.sp)
+                    }
+                    TextButton(onClick = onCopyLogs, enabled = logsText.isNotBlank(), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                        Text(stringResource(R.string.copy), fontSize = 12.sp)
+                    }
+                    TextButton(onClick = onRefreshLogs, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                        Text(stringResource(R.string.btn_refresh_logs), fontSize = 12.sp)
+                    }
                 }
             }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                    Text(
+                        if (isZh) "实时黑匣子日志" else "Live Flight Recorder",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        if (isZh) "关键步骤事前 fsync 落盘，硬重启/恐慌后仍可定位最后断点（仅存私有目录，不写 /sdcard）"
+                        else "fsync before critical steps to pinpoint panics/reboots (private storage only)",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
+                    )
+                }
+                Switch(checked = traceLogEnabled, onCheckedChange = onToggleTraceLog)
+            }
+            HorizontalDivider()
             SelectionContainer {
                 Text(
                     text = logsText.ifBlank { stringResource(R.string.logs_empty) },

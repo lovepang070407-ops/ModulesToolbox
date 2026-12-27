@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="$HOME/nyazygisk_build_tmp"
 rm -rf "$WORK" && mkdir -p "$WORK"
-git clone --depth 1 --recurse-submodules https://github.com/HSSkyBoy/NyaZygisk.git "$WORK"
+git -c http.version=HTTP/1.1 clone --depth 1 --recurse-submodules https://github.com/HSSkyBoy/NyaZygisk.git "$WORK"
 
 # 1. Standalone 补丁 (放行 RootImpl::None)
 python3 - <<'PY'
@@ -36,7 +36,11 @@ fi
 [ -n "$NDK" ] && [ -d "$NDK" ] || { echo "ERR: 未找到 Android NDK" >&2; exit 1; }
 STRIP="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
 WORK_DIR="/data/system_de/0/.nz"
-VER="v2.7.0-standalone"
+VER_BASE="$(sed -nE 's/.*\b(verName|versionName)\b[^"]*"([^"]+)".*/\2/p' "$WORK/build.gradle.kts" "$WORK/module/build.gradle.kts" 2>/dev/null | head -n 1 | tr -d '\r')"
+VER_CODE=""
+case "$VER_BASE" in ""|*'$'*) VER_BASE="$(git -C "$WORK" describe --tags --abbrev=0 2>/dev/null || git -C "$WORK" rev-parse --short HEAD 2>/dev/null || echo 'upstream')" ;; esac
+VER="${VER_BASE}-standalone"
+echo "Using upstream NyaZygisk version: $VER (code=${VER_CODE:-keep})"
 
 ABI="arm64-v8a"
 TRIPLE="aarch64-linux-android"
@@ -66,6 +70,10 @@ cp -f "$WORK/zygiskd/build_arm64-v8a/aarch64-linux-android/release/zygiskd" "$DE
 cp -f "$WORK/loader/build_arm64-v8a/libzygisk_ptrace.so" "$DEST_NYA/bin/zygisk-ptrace64"
 cp -f "$WORK/loader/build_arm64-v8a/libzygisk.so" "$DEST_NYA/lib64/libzygisk.so"
 cp -f "$WORK/loader/build_arm64-v8a/libsys_bridge.so" "$DEST_NYA/lib64/libsys_bridge.so"
+if [ -f "$DEST_NYA/module.prop" ]; then
+  sed -i "s/^version=.*/version=${VER}/" "$DEST_NYA/module.prop"
+  [ -n "${VER_CODE:-}" ] && sed -i "s/^versionCode=.*/versionCode=${VER_CODE}/" "$DEST_NYA/module.prop"
+fi
 
 "$STRIP" --strip-all -R .comment "$DEST_NYA/bin/zygiskd64"
 rm -rf "$WORK"
