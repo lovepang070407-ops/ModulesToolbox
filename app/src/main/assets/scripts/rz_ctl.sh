@@ -271,54 +271,174 @@ USHIM
     cat >> "$PAYLOAD/shims/resetprop" <<'RPSHIM'
 [ -x "$REAL_RP" ] || exit 127
 
-if [ "${1:-}" = "-w" ]; then
-  _name="${2:-}"
-  [ -n "$_name" ] || exit 1
-  if [ $# -ge 3 ]; then
-    _old="$3"
-    _i=0
-    while [ "$_i" -lt 300 ]; do
-      _cur=$(/system/bin/getprop "$_name" 2>/dev/null)
-      if [ -n "$_cur" ] && [ "$_cur" != "$_old" ]; then
-        exit 0
-      fi
-      sleep 0.2
-      _i=$((_i + 1))
-    done
-    exit 1
+[ "${1:-}" = "resetprop" ] && shift
+
+# 显式查询 / 高级控制命令直接透传
+case "${1:-}" in
+  ""|-h|--help|-P|--seals|--seal|-sl|--seal-arena|-sla|--unseal|--unseal-arena|--compact|--nuke|-nk|--hexpatch-delete|--observe-init|--dir)
+    exec "$REAL_RP" "$@"
+    ;;
+  -w|--wait)
+    _name="${2:-}"
+    [ -n "$_name" ] || exit 1
+    if [ $# -ge 3 ]; then
+      _old="$3"
+      _i=0
+      while [ "$_i" -lt 300 ]; do
+        _cur=$(/system/bin/getprop "$_name" 2>/dev/null)
+        if [ -n "$_cur" ] && [ "$_cur" != "$_old" ]; then
+          exit 0
+        fi
+        sleep 0.2
+        _i=$((_i + 1))
+      done
+      exit 1
+    else
+      _i=0
+      while [ "$_i" -lt 300 ]; do
+        _cur=$(/system/bin/getprop "$_name" 2>/dev/null)
+        [ -n "$_cur" ] && exit 0
+        sleep 0.2
+        _i=$((_i + 1))
+      done
+      exit 1
+    fi
+    ;;
+esac
+
+stealth_set() {
+  _sk="$1"
+  _sv="$2"
+  _sp="$3"
+  if [ "$_sp" = "1" ]; then
+    "$REAL_RP" --stealth -p "$_sk" "$_sv" && return 0
+    "$REAL_RP" -p "$_sk" "$_sv"
   else
-    _i=0
-    while [ "$_i" -lt 300 ]; do
-      _cur=$(/system/bin/getprop "$_name" 2>/dev/null)
-      [ -n "$_cur" ] && exit 0
-      sleep 0.2
-      _i=$((_i + 1))
-    done
-    exit 1
+    case "$_sk" in
+      ro.*)
+        "$REAL_RP" --stealth "$_sk" "$_sv" && return 0
+        "$REAL_RP" -n "$_sk" "$_sv"
+        ;;
+      *)
+        "$REAL_RP" -n "$_sk" "$_sv" && return 0
+        "$REAL_RP" --stealth "$_sk" "$_sv"
+        ;;
+    esac
   fi
+}
+stealth_del() {
+  _dk="$1"
+  _dp="$2"
+  [ -n "$_dk" ] || return 1
+  "$REAL_RP" "$_dk" >/dev/null 2>&1 || return 0
+  if [ "$_dp" = "1" ]; then
+    "$REAL_RP" -p --nuke "$_dk" >/dev/null 2>&1 && return 0
+    "$REAL_RP" --hexpatch-delete "$_dk" >/dev/null 2>&1 && return 0
+    "$REAL_RP" -p --delete "$_dk" && "$REAL_RP" --compact
+  else
+    "$REAL_RP" --nuke "$_dk" >/dev/null 2>&1 && return 0
+    "$REAL_RP" --hexpatch-delete "$_dk" >/dev/null 2>&1 && return 0
+    "$REAL_RP" --delete "$_dk" && "$REAL_RP" --compact
+  fi
+}
+
+_persist=0
+_del=0
+_if_diff=0
+_has_match=0
+_match_needle=""
+_file_arg=""
+_end_opts=0
+_pos_cnt=0
+_p1=""
+_p2=""
+
+while [ $# -gt 0 ]; do
+  _a="$1"
+  if [ "$_end_opts" = "0" ]; then
+    case "$_a" in
+      --) _end_opts=1; shift; continue ;;
+      -n|-v|--quiet|--skip-svc|--skip-persist|--stealth|-st|--init) shift; continue ;;
+      -p) _persist=1; shift; continue ;;
+      -d|--delete|--delete-if-exist) _del=1; shift; continue ;;
+      --if-diff) _if_diff=1; shift; continue ;;
+      --if-match)
+        _has_match=1
+        shift
+        _match_needle="${1:-}"
+        [ $# -gt 0 ] && shift
+        continue
+        ;;
+      -f)
+        shift
+        _file_arg="${1:-}"
+        [ $# -gt 0 ] && shift
+        continue
+        ;;
+      -P|--dir|--timeout|--duration|--seal|-sl|--seal-arena|-sla|--unseal|--unseal-arena|--nuke|-nk|--hexpatch-delete)
+        exec "$REAL_RP" "$@"
+        ;;
+    esac
+  fi
+  if [ "$_pos_cnt" = "0" ]; then
+    _p1="$_a"
+    _pos_cnt=1
+  elif [ "$_pos_cnt" = "1" ]; then
+    _p2="$_a"
+    _pos_cnt=2
+  else
+    # 超出 2 个位置参数，原样交给 REAL_RP
+    exec "$REAL_RP" "$_p1" "$_p2" "$@"
+  fi
+  shift
+done
+
+if [ -n "$_file_arg" ]; then
+  [ -r "$_file_arg" ] || exit 1
+  while IFS= read -r _fl || [ -n "$_fl" ]; do
+    _fl=$(printf '%s' "$_fl" | tr -d '\r' | sed 's/^[[:space:]]*//')
+    case "$_fl" in ""|\#*) continue ;; *=*) ;; *) continue ;; esac
+    _fk=$(printf '%s' "${_fl%%=*}" | sed 's/[[:space:]]*$//')
+    _fv=$(printf '%s' "${_fl#*=}" | sed 's/^[[:space:]]*//')
+    [ -n "$_fk" ] && stealth_set "$_fk" "$_fv" "$_persist" || true
+  done < "$_file_arg"
+  exit 0
 fi
 
-if [ "${1:-}" = "-n" ] && [ $# -eq 3 ]; then
-  case "$2" in
-    -*) ;;
-    *)
-      "$REAL_RP" --stealth "$2" "$3" || exec "$REAL_RP" -n "$2" "$3"
+if [ "$_del" = "1" ] && [ "$_pos_cnt" = "1" ]; then
+  stealth_del "$_p1" "$_persist"
+  exit $?
+fi
+
+if [ "$_pos_cnt" = "2" ]; then
+  if [ "$_if_diff" = "1" ]; then
+    _cur=$("$REAL_RP" "$_p1" 2>/dev/null)
+    if [ -n "$_cur" ] && [ "$_cur" != "$_p2" ]; then
+      stealth_set "$_p1" "$_p2" "$_persist"
       exit $?
-      ;;
-  esac
-fi
-
-if [ $# -eq 2 ]; then
-  case "$1" in
-    -*) ;;
-    *)
-      "$REAL_RP" --stealth "$1" "$2" || exec "$REAL_RP" -n "$1" "$2"
+    fi
+    exit 0
+  fi
+  if [ "$_has_match" = "1" ]; then
+    _cur=$("$REAL_RP" "$_p1" 2>/dev/null)
+    if [ "$_cur" = "$_match_needle" ]; then
+      stealth_set "$_p1" "$_p2" "$_persist"
       exit $?
-      ;;
-  esac
+    fi
+    exit 0
+  fi
+  stealth_set "$_p1" "$_p2" "$_persist"
+  exit $?
 fi
 
-exec "$REAL_RP" "$@"
+if [ "$_pos_cnt" = "1" ]; then
+  if [ "$_persist" = "1" ]; then
+    exec "$REAL_RP" -p "$_p1"
+  fi
+  exec "$REAL_RP" "$_p1"
+fi
+
+exec "$REAL_RP"
 RPSHIM
     chmod 0755 "$PAYLOAD/shims/resetprop"
   fi
@@ -1720,6 +1840,26 @@ for _xd in "$MODROOT"/*; do
     _xp_dir="$_xd"
     break
   fi
+done
+
+for _dd in "$MODROOT"/*; do
+  [ -d "$_dd" ] || continue
+  _did=$(basename "$_dd")
+  case "$_did" in .*|rezygisk|zygisksu) continue ;; esac
+  [ -f "$_dd/disable" ] || continue
+  for _dp in $(ps -eo pid,args 2>/dev/null | awk -v self="$$" -v pat="$_dd/" '$1 != self && $2 !~ /(^|\/)(awk|grep)$/ && index($0, pat) > 0 { print $1 }'); do
+    kill -TERM "$_dp" 2>/dev/null || true
+  done
+done
+sleep 0.2
+for _dd in "$MODROOT"/*; do
+  [ -d "$_dd" ] || continue
+  _did=$(basename "$_dd")
+  case "$_did" in .*|rezygisk|zygisksu) continue ;; esac
+  [ -f "$_dd/disable" ] || continue
+  for _dp in $(ps -eo pid,args 2>/dev/null | awk -v self="$$" -v pat="$_dd/" '$1 != self && $2 !~ /(^|\/)(awk|grep)$/ && index($0, pat) > 0 { print $1 }'); do
+    kill -KILL "$_dp" 2>/dev/null || true
+  done
 done
 
 if [ "$AUTO_SCRIPTS" = "1" ]; then

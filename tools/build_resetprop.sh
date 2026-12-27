@@ -6,11 +6,41 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="$HOME/resetprop_build_tmp"
 rm -rf "$WORK"
 
-if [ -d "/tmp/rprs_check/.git" ]; then
+if [ -d "/tmp/rprs_inspect/.git" ]; then
+  mv /tmp/rprs_inspect "$WORK"
+elif [ -d "/tmp/rprs_check/.git" ]; then
   mv /tmp/rprs_check "$WORK"
 else
-  git clone --depth 1 https://github.com/Enginex0/resetprop-rs.git "$WORK"
+  git -c http.version=HTTP/1.1 -c http.postBuffer=524288000 clone --depth 1 https://github.com/Enginex0/resetprop-rs.git "$WORK" \
+    || { mkdir -p "$WORK" && curl -fSL --http1.1 --retry 3 https://github.com/Enginex0/resetprop-rs/archive/refs/heads/main.tar.gz | tar -xz --strip-components=1 -C "$WORK"; }
 fi
+
+WORK_DIR="$WORK" python3 - <<'RPPY'
+import os
+from pathlib import Path
+
+info = Path(os.environ["WORK_DIR"]) / "crates/resetprop/src/info.rs"
+s = info.read_text()
+
+i0 = s.index("pub(crate) fn write_value_quiet(&self, value: &str) -> Result<()> {")
+i_lq = s.index("fn write_long_value_quiet(&self", i0)
+old_q = "        let counter = (((serial & 0x00FFFFFF) | 1).wrapping_add(1)) & 0x00FFFFFF;\n        let new_serial = counter | ((value.len() as u32) << 24);"
+new_q = "        let new_serial = (value.len() as u32) << 24;"
+iq = s.index(old_q, i0)
+assert iq < i_lq, "write_value_quiet anchor out of range"
+s = s[:iq] + new_q + s[iq + len(old_q):]
+
+i_lq = s.index("fn write_long_value_quiet(&self")
+i_ps = s.index("pub(crate) fn write_value_quiet_preserve_serial", i_lq)
+old_lq = "        let counter = (((serial & 0x00FFFFFF) | 1).wrapping_add(1)) & 0x00FFFFFF;\n        let new_serial = counter | (LONG_VALUE_SERIAL_LEN << 24) | LONG_FLAG;"
+new_lq = "        let new_serial = (LONG_VALUE_SERIAL_LEN << 24) | LONG_FLAG;"
+ilq = s.index(old_lq, i_lq)
+assert ilq < i_ps, "write_long_value_quiet anchor out of range"
+s = s[:ilq] + new_lq + s[ilq + len(old_lq):]
+
+info.write_text(s)
+print("resetprop-rs stealth zero-serial patch applied!")
+RPPY
 
 export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/android-sdk}}"
 NDK="${NDK:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"

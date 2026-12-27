@@ -434,6 +434,7 @@ static bool rs_is_rp_path(const char *name)
 static const char *const paths[] = {
 "/system/bin/resetprop",
 "/system/xbin/resetprop",
+"/system_ext/bin/resetprop",
 "/sbin/resetprop",
 "/vendor/bin/resetprop",
 "/product/bin/resetprop",
