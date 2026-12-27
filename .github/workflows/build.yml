@@ -158,6 +158,10 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           REF: ${{ github.ref }}
           EVENT_NAME: ${{ github.event_name }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          RS_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          RS_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          RS_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
           chmod +x gradlew
@@ -195,7 +199,12 @@ jobs:
           fi
 
           rm -rf dist && mkdir -p dist
-          if ./gradlew assembleRelease "${VERSION_ARGS[@]}" --stacktrace && [ -f app/build/outputs/apk/release/app-release.apk ]; then
+          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${RS_KEYSTORE_PASSWORD:-}" ] && [ -n "${RS_KEY_ALIAS:-}" ] && [ -n "${RS_KEY_PASSWORD:-}" ]; then
+            export RS_KEYSTORE_FILE="$RUNNER_TEMP/rs_signing.keystore"
+            printf '%s' "$KEYSTORE_BASE64" | tr -d ' \r\n' | base64 -d > "$RS_KEYSTORE_FILE"
+            echo "Keystore decoded from GitHub Secrets"
+          fi
+          if [ -n "${RS_KEYSTORE_FILE:-}" ] && ./gradlew assembleRelease "${VERSION_ARGS[@]}" --stacktrace && [ -f app/build/outputs/apk/release/app-release.apk ]; then
             cp -f app/build/outputs/apk/release/app-release.apk dist/app-release.apk
             echo "Using signed release APK"
           else
@@ -203,6 +212,7 @@ jobs:
             cp -f app/build/outputs/apk/debug/app-debug.apk dist/app-debug.apk
             echo "Using debug-signed APK (installable without release keystore)"
           fi
+          [ -n "${RS_KEYSTORE_FILE:-}" ] && rm -f "$RS_KEYSTORE_FILE"
           ls -lh dist/
 
       - name: Upload Artifact

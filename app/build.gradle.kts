@@ -15,9 +15,27 @@ android {
         versionName = (project.findProperty("appVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.8.0"
     }
 
+    signingConfigs {
+        val ksPath = System.getenv("RS_KEYSTORE_FILE")
+        val ksPass = System.getenv("RS_KEYSTORE_PASSWORD")
+        val keyAliasVal = System.getenv("RS_KEY_ALIAS")
+        val keyPassVal = System.getenv("RS_KEY_PASSWORD")
+        if (!ksPath.isNullOrBlank() && file(ksPath).isFile &&
+            !ksPass.isNullOrBlank() && !keyAliasVal.isNullOrBlank() && !keyPassVal.isNullOrBlank()
+        ) {
+            create("release") {
+                storeFile = file(ksPath)
+                storePassword = ksPass
+                keyAlias = keyAliasVal
+                keyPassword = keyPassVal
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfigs.findByName("release")?.let { signingConfig = it }
         }
     }
 
