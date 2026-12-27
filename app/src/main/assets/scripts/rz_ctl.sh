@@ -16,23 +16,46 @@ VFS_HASH_FILE="$PAYLOAD/.vfs_hash"
 VFS_STATE_FILE="$PAYLOAD/.vfs_state"
 OVL_LIST="$PAYLOAD/.ovl_mounts"
 SU_STATE="${RS_SU_STATE:-/data/adb/.rs_st}"
+RS_BIN_DIR="/data/adb/.rs_bin"
 SU_ALLOW_FILE="$SU_STATE/allow.uids"
 SU_DIR_FILE="$SU_STATE/dir_name"
 SU_SOCK_FILE="$SU_STATE/sock_name"
 SU_PID_FILE="$SU_STATE/rs_sud.pid"
 D2O_DIR_FILE="$SU_STATE/d2o_dir"
 SELF_UID_FILE="$SU_STATE/self.uid"
+HIDE_ZW_FILE="$SU_STATE/hide_zw"
+HIDE_UIDS_FILE="$SU_STATE/hide_uids"
+SPOOF_STAT_FILE="$SU_STATE/spoof_stat"
+SE_MODE_FILE="$SU_STATE/se_mode"
 SU_LOG="$PAYLOAD/sud.log"
 SOFT_REBOOT_SH="$PAYLOAD/soft_reboot.sh"
-mkdir -p "$PAYLOAD" 2>/dev/null || true
-chmod 0700 "$PAYLOAD" 2>/dev/null || true
+
+mkdir -p "$PAYLOAD" "$SU_STATE" 2>/dev/null || true
+chmod 0700 "$PAYLOAD" "$SU_STATE" 2>/dev/null || true
+chown 0:0 "$SU_STATE" 2>/dev/null || true
+
 if [ -n "${RS_SELF_UID:-}" ]; then
-  mkdir -p "$SU_STATE" 2>/dev/null || true
-  chown 0:0 "$SU_STATE" 2>/dev/null || true
-  chmod 0700 "$SU_STATE" 2>/dev/null || true
   printf '%s' "$RS_SELF_UID" > "$SELF_UID_FILE" 2>/dev/null || true
   chmod 0600 "$SELF_UID_FILE" 2>/dev/null || true
 fi
+if [ "${RS_HIDE_ZW:-}" = "0" ] || [ "${RS_HIDE_ZW:-}" = "1" ]; then
+  printf '%s' "$RS_HIDE_ZW" > "$HIDE_ZW_FILE" 2>/dev/null || true
+  chmod 0600 "$HIDE_ZW_FILE" 2>/dev/null || true
+fi
+if [ "${RS_HIDE_UIDS:-}" = "0" ] || [ "${RS_HIDE_UIDS:-}" = "1" ]; then
+  printf '%s' "$RS_HIDE_UIDS" > "$HIDE_UIDS_FILE" 2>/dev/null || true
+  chmod 0600 "$HIDE_UIDS_FILE" 2>/dev/null || true
+fi
+if [ "${RS_SPOOF_STAT:-}" = "0" ] || [ "${RS_SPOOF_STAT:-}" = "1" ]; then
+  printf '%s' "$RS_SPOOF_STAT" > "$SPOOF_STAT_FILE" 2>/dev/null || true
+  chmod 0600 "$SPOOF_STAT_FILE" 2>/dev/null || true
+fi
+case "${RS_SE_MODE:-}" in
+  bl_fast|kprobe|none)
+    printf '%s' "$RS_SE_MODE" > "$SE_MODE_FILE" 2>/dev/null || true
+    chmod 0600 "$SE_MODE_FILE" 2>/dev/null || true
+    ;;
+esac
 
 CMD="${1:-status}"
 ARG2="${2:-}"
@@ -40,6 +63,42 @@ ARG3="${3:-}"
 ARG4="${4:-}"
 ARG5="${5:-}"
 ARG6="${6:-}"
+
+read_hide_zw_flag() {
+  _v=$(cat "$HIDE_ZW_FILE" 2>/dev/null | tr -cd '01')
+  [ "$_v" = "0" ] && echo "0" || echo "1"
+}
+
+read_hide_uids_flag() {
+  _v=$(cat "$HIDE_UIDS_FILE" 2>/dev/null | tr -cd '01')
+  [ "$_v" = "0" ] && echo "0" || echo "1"
+}
+
+read_spoof_stat_flag() {
+  _v=$(cat "$SPOOF_STAT_FILE" 2>/dev/null | tr -cd '01')
+  [ "$_v" = "1" ] && echo "1" || echo "0"
+}
+
+read_se_mode_cfg() {
+  _v=$(cat "$SE_MODE_FILE" 2>/dev/null | tr -d ' \r\n')
+  case "$_v" in
+    bl_fast|kprobe|none) printf '%s' "$_v" ;;
+    *) printf 'bl_fast' ;;
+  esac
+}
+
+escape_cgroup() {
+  _pid="${1:-$$}"
+  if [ -w /sys/fs/cgroup/cgroup.procs ]; then
+    printf '%s\n' "$_pid" > /sys/fs/cgroup/cgroup.procs 2>/dev/null || true
+  fi
+  if grep -Eq 'uid_[1-9][0-9]*' "/proc/$_pid/cgroup" 2>/dev/null; then
+    [ -w /sys/fs/cgroup/uid_0/cgroup.procs ] && printf '%s\n' "$_pid" > /sys/fs/cgroup/uid_0/cgroup.procs 2>/dev/null || true
+  fi
+  for _cgf in /acct/cgroup.procs /acct/uid_0/tasks /dev/cpuset/cgroup.procs /dev/memcg/cgroup.procs /dev/blkio/cgroup.procs /dev/stune/cgroup.procs; do
+    [ -w "$_cgf" ] && printf '%s\n' "$_pid" > "$_cgf" 2>/dev/null || true
+  done
+}
 
 get_tracer() { awk '/^TracerPid:/{print $2}' /proc/1/status 2>/dev/null; }
 
@@ -53,8 +112,14 @@ find_procs_by_exe() {
   _name="$1"
   _want_ppid="${2:-}"
   _pids=$(ls -l /proc/[0-9]*/exe 2>/dev/null | awk -v n="$_name" -v self="$$" '
-    $(NF-1) == "->" || $(NF-2) == "->" {
-      tgt = ($(NF-1) == "->") ? $NF : $(NF-1)
+    {
+      tgt = ""
+      for (i = 1; i <= NF; i++) {
+        if ($i == "->") {
+          tgt = $(i + 1)
+          break
+        }
+      }
       if (tgt ~ ("/" n "$")) {
         for (i = 1; i <= NF; i++) {
           if ($i ~ /^\/proc\/[0-9]+\/exe$/) {
@@ -83,6 +148,17 @@ get_nya_pids() {
   echo "$M $D"
 }
 
+get_pid1_zygote64() {
+  for _zp in $(pidof zygote64 2>/dev/null); do
+    _zpp=$(awk '/^PPid:/{print $2}' "/proc/$_zp/status" 2>/dev/null)
+    if [ "$_zpp" = "1" ]; then
+      printf '%s\n' "$_zp"
+      return 0
+    fi
+  done
+  pidof zygote64 2>/dev/null | awk '{print $1}'
+}
+
 check_context_state() {
   _ctx="$1"
   _err=$( (printf '%s' "$_ctx" > /sys/fs/selinux/context) 2>&1 ) && { echo "ok"; return 0; }
@@ -92,11 +168,15 @@ check_context_state() {
   esac
 }
 
+can_run_in_core() {
+  [ -x /system/bin/runcon ] && /system/bin/runcon u:r:rs_core:s0 /system/bin/sh -c : >/dev/null 2>&1
+}
+
 check_rs_core_domain() {
   _st=$(check_context_state 'u:r:rs_core:s0')
   if [ "$_st" = "ok" ]; then
     echo 1
-  elif [ "$_st" = "denied" ] && command -v runcon >/dev/null 2>&1 && runcon u:r:rs_core:s0 /system/bin/true 2>/dev/null; then
+  elif [ "$_st" = "denied" ] && can_run_in_core; then
     echo 1
   else
     echo 0
@@ -108,7 +188,7 @@ check_zygisk_file_type() {
   _st2=$(check_context_state 'u:r:rs_core:s0')
   if [ "$_st1" = "ok" ] && [ "$_st2" = "ok" ]; then
     echo 1
-  elif [ "$_st1" = "denied" ] && [ "$_st2" = "denied" ] && command -v runcon >/dev/null 2>&1 && runcon u:r:rs_core:s0 /system/bin/true 2>/dev/null; then
+  elif [ "$_st1" = "denied" ] && [ "$_st2" = "denied" ] && can_run_in_core; then
     echo 1
   else
     echo 0
@@ -116,8 +196,8 @@ check_zygisk_file_type() {
 }
 
 run_in_core() {
-  if [ "$(check_rs_core_domain)" = "1" ] && command -v runcon >/dev/null 2>&1; then
-    runcon u:r:rs_core:s0 "$@"
+  if can_run_in_core; then
+    /system/bin/runcon u:r:rs_core:s0 "$@"
   else
     "$@"
   fi
@@ -132,7 +212,7 @@ clean_val() { printf '%s' "$1" | tr '\t\r\n' '   '; }
 
 get_cpu_abis() {
   P1=$(getprop ro.system.product.cpu.abilist)
-  P2=$(getprop ro.product.cpu.abilist)
+  P2=$(getprop ro.product.abilist)
   if [ "${#P2}" -gt "${#P1}" ]; then printf '%s' "$P2"; else printf '%s' "$P1"; fi
 }
 
@@ -146,6 +226,14 @@ atomic_cp() {
   [ -n "$ctx" ] && chcon "$ctx" "$tmp" 2>/dev/null || true
   mv -f "$tmp" "$dst" || { rm -f "$tmp"; return 1; }
   return 0
+}
+
+stat_meta() {
+  _sp="$1"
+  if [ -x "$PAYLOAD/bin/busybox" ]; then
+    "$PAYLOAD/bin/busybox" stat -c '%d:%i:%u:%g:%X:%Y:%Z' "$_sp" 2>/dev/null && return 0
+  fi
+  /system/bin/stat -c '%d:%i:%u:%g:%X:%Y:%Z' "$_sp" 2>/dev/null
 }
 
 install_shims() {
@@ -180,7 +268,7 @@ USHIM
   chmod 0755 "$PAYLOAD/shims/unshare"
   if [ -x "$PAYLOAD/bin/resetprop" ]; then
     printf '#!/system/bin/sh\nREAL_RP="%s/bin/resetprop"\n' "$PAYLOAD" > "$PAYLOAD/shims/resetprop"
-    cat >> "$PAYLOAD/shims/resetprop" <<'RPSHIM' 
+    cat >> "$PAYLOAD/shims/resetprop" <<'RPSHIM'
 [ -x "$REAL_RP" ] || exit 127
 
 if [ "${1:-}" = "-w" ]; then
@@ -330,6 +418,13 @@ UZSHIM
       [ -e "$PAYLOAD/shims/$app" ] || ln -sf "$PAYLOAD/bin/busybox" "$PAYLOAD/shims/$app"
     done
   fi
+  mkdir -p "$RS_BIN_DIR" 2>/dev/null || true
+  chown 0:0 "$RS_BIN_DIR" 2>/dev/null || true
+  chmod 0700 "$RS_BIN_DIR" 2>/dev/null || true
+  chcon u:object_r:adb_data_file:s0 "$RS_BIN_DIR" 2>/dev/null || true
+  [ -x "$PAYLOAD/bin/rs_su" ] && atomic_cp "$PAYLOAD/bin/rs_su" "$RS_BIN_DIR/su" 0755 u:object_r:system_file:s0 || true
+  [ -f "$PAYLOAD/shims/resetprop" ] && atomic_cp "$PAYLOAD/shims/resetprop" "$RS_BIN_DIR/resetprop" 0755 u:object_r:system_file:s0 || true
+  [ -x "$PAYLOAD/bin/busybox" ] && atomic_cp "$PAYLOAD/bin/busybox" "$RS_BIN_DIR/busybox" 0755 u:object_r:system_file:s0 || true
 }
 
 write_core_mode_config() {
@@ -589,13 +684,14 @@ cleanup_overlay() {
 
 label_overlay_dir() {
   _odir="$1"
+  _mod_root="$2"
   find "$_odir" -type d 2>/dev/null | while IFS= read -r _sd; do
     [ -n "$_sd" ] || continue
     chmod 0755 "$_sd" 2>/dev/null || true
     chcon u:object_r:system_file:s0 "$_sd" 2>/dev/null || true
   done
   find "$_odir" -type f 2>/dev/null | while IFS= read -r _f; do
-    [ -n "$_f" ] && label_module_sysfile "$_f" "${_f#$_d2}"
+    [ -n "$_f" ] && label_module_sysfile "$_f" "${_f#$_mod_root}"
   done
 }
 
@@ -607,6 +703,12 @@ mount_overlay_subdir() {
   [ -d "$_target" ] || return 1
   grep -qxF "$_target" "$OVL_LIST" 2>/dev/null && return 0
 
+  _pmeta=$(stat_meta "$_target")
+  _ovl_tmp="$PAYLOAD/.ovl_rules.tmp"
+  _ovl_seen="$PAYLOAD/.ovl_path_seen.tmp"
+  : > "$_ovl_tmp"
+  : > "$_ovl_seen"
+
   _ldirs=""
   for _d2 in "$MODROOT"/*; do
     [ -d "$_d2" ] || continue
@@ -616,15 +718,30 @@ mount_overlay_subdir() {
     for _cand in "$_d2/$_part/$_sname" "$_d2/system/$_part/$_sname"; do
       [ "$_part" = "system" ] && [ "$_cand" = "$_d2/system/$_part/$_sname" ] && continue
       [ -d "$_cand" ] || continue
-      label_overlay_dir "$_cand"
+      label_overlay_dir "$_cand" "$_d2"
       _ldirs="${_ldirs:+$_ldirs:}$_cand"
+      find "$_cand" \( -type f -o -type l -o -type d \) 2>/dev/null | while IFS= read -r _oi; do
+        [ -n "$_oi" ] && [ "$_oi" != "$_cand" ] || continue
+        _osub="${_oi#$_cand}"
+        _oreal="${_target}${_osub}"
+        grep -qxF "$_oreal" "$_ovl_seen" 2>/dev/null && continue
+        printf '%s\n' "$_oreal" >> "$_ovl_seen"
+        if [ -e "$_oreal" ] || [ -L "$_oreal" ]; then
+          _ometa=$(stat_meta "$_oreal")
+          [ -n "$_ometa" ] && printf '%s\t-\tovl_rep\t%s\n' "$_oreal" "$_ometa" >> "$_ovl_tmp"
+        else
+          [ -n "$_pmeta" ] && printf '%s\t-\tovl_new\t%s\n' "$_oreal" "$_pmeta" >> "$_ovl_tmp"
+        fi
+      done
     done
   done
-  [ -n "$_ldirs" ] || return 1
-  if mount -t overlay overlay -o "lowerdir=${_ldirs}:${_target}" "$_target" 2>/dev/null; then
+  if [ -n "$_ldirs" ] && mount -t overlay overlay -o "lowerdir=${_ldirs}:${_target}" "$_target" 2>/dev/null; then
     printf '%s\n' "$_target" >> "$OVL_LIST"
+    cat "$_ovl_tmp" >> "$VFS_RULES" 2>/dev/null || true
+    rm -f "$_ovl_tmp" "$_ovl_seen"
     return 0
   fi
+  rm -f "$_ovl_tmp" "$_ovl_seen"
   return 1
 }
 
@@ -725,7 +842,6 @@ FLIST
 }
 
 apply_both_mounts() {
-  # VFS+OFS: 含新增文件/链接/目录的子目录挂 OverlayFS，其余已有文件走无痕 rs_vfs
   cleanup_overlay
   : > "$OVL_LIST"
   _handled_file="$PAYLOAD/.ovl_seen"
@@ -800,6 +916,7 @@ get_su_daemon_pid() {
 }
 
 read_hide_uids_csv() {
+  [ "$(read_hide_uids_flag)" = "1" ] || return 0
   _self=$(cat "$SELF_UID_FILE" 2>/dev/null | tr -cd '0-9')
   _allow=$(read_su_allow_csv)
   sanitize_uids_csv "${_allow}${_allow:+,}${_self}"
@@ -812,6 +929,36 @@ sync_hide_uids_kernel() {
     [ -e /sys/module/rs_vfs/parameters/hide_uids ] || exit 0
     printf "%s\n" "$1" > /sys/module/rs_vfs/parameters/hide_uids 2>/dev/null || true
   ' _ "$_hcsv" || true
+}
+
+sync_hide_zw_kernel() {
+  _zw=$(read_hide_zw_flag)
+  [ -d /sys/module/rs_vfs/parameters ] || return 0
+  run_in_core /system/bin/sh -c '
+    [ -e /sys/module/rs_vfs/parameters/hide_zw ] || exit 0
+    printf "%s\n" "$1" > /sys/module/rs_vfs/parameters/hide_zw 2>/dev/null || true
+  ' _ "$_zw" || true
+}
+
+sync_spoof_stat_kernel() {
+  _ss=$(read_spoof_stat_flag)
+  [ -d /sys/module/rs_vfs/parameters ] || return 0
+  run_in_core /system/bin/sh -c '
+    [ -e /sys/module/rs_vfs/parameters/spoof_stat ] || exit 0
+    printf "%s\n" "$1" > /sys/module/rs_vfs/parameters/spoof_stat 2>/dev/null || true
+  ' _ "$_ss" || true
+}
+
+sync_root_tools_kernel() {
+  [ -d /sys/module/rs_vfs/parameters ] || return 0
+  _rsu=""
+  _rrp=""
+  [ -x "$RS_BIN_DIR/su" ] && _rsu="$RS_BIN_DIR/su"
+  [ -x "$RS_BIN_DIR/resetprop" ] && _rrp="$RS_BIN_DIR/resetprop"
+  run_in_core /system/bin/sh -c '
+    [ -e /sys/module/rs_vfs/parameters/root_su ] && printf "%s\n" "$1" > /sys/module/rs_vfs/parameters/root_su 2>/dev/null || true
+    [ -e /sys/module/rs_vfs/parameters/root_rp ] && printf "%s\n" "$2" > /sys/module/rs_vfs/parameters/root_rp 2>/dev/null || true
+  ' _ "$_rsu" "$_rrp" || true
 }
 
 su_write_kernel_params() {
@@ -847,7 +994,9 @@ su_cleanup_runtime() {
 }
 
 su_ensure_runtime() {
-  _se_mode="${1:-bl_fast}"
+  _se_mode="${1:-$(read_se_mode_cfg)}"
+  _hide_se=1
+  [ "$_se_mode" = "none" ] && _hide_se=0
   _csv=$(read_su_allow_csv)
   if [ -z "$_csv" ]; then
     su_cleanup_runtime
@@ -906,18 +1055,26 @@ su_ensure_runtime() {
   if [ -z "$_dpid" ]; then
     for _oldp in $(find_procs_by_exe rs_sud 1); do
       kill -TERM "$_oldp" 2>/dev/null || true
-      for _ in 1 2 3 4 5 6 7 8 9 10; do
+      _wi=0
+      while [ "$_wi" -lt 10 ]; do
         kill -0 "$_oldp" 2>/dev/null || break
         sleep 0.05
+        _wi=$((_wi + 1))
       done
     done
     rm -f "$SU_PID_FILE"
-    setsid sh -c 'if [ -x /system/bin/runcon ] && printf %s u:r:rs_core:s0 >/sys/fs/selinux/context 2>/dev/null; then exec /system/bin/runcon u:r:rs_core:s0 "$1" --sock "$2" --allow "$3" --pidfile "$4"; else exec "$1" --sock "$2" --allow "$3" --pidfile "$4"; fi' _ \
-      "$PAYLOAD/bin/rs_sud" "$_sname" "$SU_ALLOW_FILE" "$SU_PID_FILE" </dev/null >"$SU_LOG" 2>&1 &
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
+    install_shims
+    if can_run_in_core; then
+      setsid /system/bin/runcon u:r:rs_core:s0 "$PAYLOAD/bin/rs_sud" --sock "$_sname" --allow "$SU_ALLOW_FILE" --pidfile "$SU_PID_FILE" --bin-dir "$RS_BIN_DIR" </dev/null >"$SU_LOG" 2>&1 &
+    else
+      setsid "$PAYLOAD/bin/rs_sud" --sock "$_sname" --allow "$SU_ALLOW_FILE" --pidfile "$SU_PID_FILE" --bin-dir "$RS_BIN_DIR" </dev/null >"$SU_LOG" 2>&1 &
+    fi
+    _wi=0
+    while [ "$_wi" -lt 15 ]; do
       _dpid=$(get_su_daemon_pid)
       [ -n "$_dpid" ] && break
       sleep 0.1
+      _wi=$((_wi + 1))
     done
     [ -n "$_dpid" ] || { echo "ERR: rs_sud 启动失败"; cat "$SU_LOG" 2>/dev/null; return 7; }
     [ -n "$_sud_hash" ] && { printf '%s' "$_sud_hash" > "$SU_STATE/rs_sud.md5"; chmod 0600 "$SU_STATE/rs_sud.md5" 2>/dev/null || true; }
@@ -928,7 +1085,9 @@ su_ensure_runtime() {
     [ -f "$PAYLOAD/extra.rules" ] || flatten_sepolicy "$PAYLOAD/extra.rules"
     [ -f "$VFS_RULES" ] || : > "$VFS_RULES"
     _hcsv=$(read_hide_uids_csv)
-    insmod "$PAYLOAD/ko/rs_vfs.ko" "rules_file=$VFS_RULES" "hide_se=1" "hide_zw=1" "se_mode=$_se_mode" "hide_file=$PAYLOAD/extra.rules" "su_target=$_cpath" "su_uids=$_csv" "hide_uids=$_hcsv" 2>&1 || {
+    _zw=$(read_hide_zw_flag)
+    _ss=$(read_spoof_stat_flag)
+    insmod "$PAYLOAD/ko/rs_vfs.ko" "rules_file=$VFS_RULES" "hide_se=$_hide_se" "hide_zw=$_zw" "spoof_stat=$_ss" "se_mode=$_se_mode" "hide_file=$PAYLOAD/extra.rules" "su_target=$_cpath" "su_uids=$_csv" "hide_uids=$_hcsv" "root_su=$RS_BIN_DIR/su" "root_rp=$RS_BIN_DIR/resetprop" 2>&1 || {
       echo "ERR: insmod rs_vfs.ko 失败"; return 9;
     }
     dmesg 2>/dev/null | grep 'rs_vfs: active!' | tail -n 1 > "$VFS_STATE_FILE" 2>/dev/null || true
@@ -996,9 +1155,13 @@ stage_xp_dex2oat() {
 }
 
 apply_vfs_if_needed() {
-  vmode="${1:-vfs}"       # vfs | overlay | both
-  semode="${2:-bl_fast}"  # bl_fast | kprobe
-  xphide="${3:-1}"        # 0 | 1
+  vmode="${1:-vfs}"
+  semode="${2:-bl_fast}"
+  xphide="${3:-1}"
+  printf '%s' "$semode" > "$SE_MODE_FILE" 2>/dev/null || true
+  chmod 0600 "$SE_MODE_FILE" 2>/dev/null || true
+  _hide_se=1
+  [ "$semode" = "none" ] && _hide_se=0
   VFS_LOADED=$(lsmod 2>/dev/null | grep -q '^rs_vfs ' && echo 1 || echo 0)
 
   : > "$VFS_RULES"
@@ -1024,29 +1187,49 @@ apply_vfs_if_needed() {
   fi
 
   [ -f "$PAYLOAD/extra.rules" ] || flatten_sepolicy "$PAYLOAD/extra.rules"
-  VKO_H=$(md5sum "$PAYLOAD/ko/rs_vfs.ko" 2>/dev/null | awk '{print $1}')
-  VRU_H=$(md5sum "$VFS_RULES" 2>/dev/null | awk '{print $1}')
-  ERU_H=$(md5sum "$PAYLOAD/extra.rules" 2>/dev/null | awk '{print $1}')
-  CUR_VH="${VKO_H}_${VRU_H}_${ERU_H}_${semode}"
-  OLD_VH=$(cat "$VFS_HASH_FILE" 2>/dev/null || echo "")
+  _ovl_devs=""
+  if [ -s "$OVL_LIST" ]; then
+    _ovl_devs=$(while IFS= read -r _omp; do
+      [ -n "$_omp" ] && stat_meta "$_omp" | cut -d: -f1
+    done < "$OVL_LIST" | tr '\n' ',')
+  fi
 
-  if [ "$VFS_LOADED" != "1" ] || [ "$CUR_VH" != "$OLD_VH" ]; then
+  _pre_su_csv=$(read_su_allow_csv)
+  _pre_su_d=$(cat "$SU_DIR_FILE" 2>/dev/null | tr -cd 'A-Za-z0-9')
+  _pre_hcsv=$(read_hide_uids_csv)
+  _zw=$(read_hide_zw_flag)
+  _ss=$(read_spoof_stat_flag)
+
+  _need_rs_vfs=0
+  if [ "$_hide_se" = "1" ] || [ "$_zw" = "1" ] || [ -s "$VFS_RULES" ] || [ -n "$_pre_su_csv" ] || [ -n "$_pre_hcsv" ]; then
+    _need_rs_vfs=1
+  fi
+
+  if [ "$_need_rs_vfs" = "0" ]; then
     [ "$VFS_LOADED" = "1" ] && rmmod rs_vfs 2>/dev/null || true
-    [ -f "$PAYLOAD/ko/rs_vfs.ko" ] || { echo "ERR: 缺少 rs_vfs.ko"; return 4; }
-    _pre_su_csv=$(read_su_allow_csv)
-    _pre_su_d=$(cat "$SU_DIR_FILE" 2>/dev/null | tr -cd 'A-Za-z0-9')
-    _pre_hcsv=$(read_hide_uids_csv)
-    if [ -n "$_pre_su_csv" ] && [ -n "$_pre_su_d" ] && [ -x "/data/$_pre_su_d/su" ]; then
-      insmod "$PAYLOAD/ko/rs_vfs.ko" "rules_file=$VFS_RULES" "hide_se=1" "hide_zw=1" "se_mode=$semode" "hide_file=$PAYLOAD/extra.rules" "su_target=/data/$_pre_su_d/su" "su_uids=$_pre_su_csv" "hide_uids=$_pre_hcsv" 2>&1 || {
-        echo "ERR: insmod rs_vfs.ko 失败"; return 5;
-      }
-    else
-      insmod "$PAYLOAD/ko/rs_vfs.ko" "rules_file=$VFS_RULES" "hide_se=1" "hide_zw=1" "se_mode=$semode" "hide_file=$PAYLOAD/extra.rules" "hide_uids=$_pre_hcsv" 2>&1 || {
-        echo "ERR: insmod rs_vfs.ko 失败"; return 5;
-      }
+    rm -f "$VFS_HASH_FILE" "$VFS_STATE_FILE"
+  else
+    VKO_H=$(md5sum "$PAYLOAD/ko/rs_vfs.ko" 2>/dev/null | awk '{print $1}')
+    VRU_H=$(md5sum "$VFS_RULES" 2>/dev/null | awk '{print $1}')
+    ERU_H=$(md5sum "$PAYLOAD/extra.rules" 2>/dev/null | awk '{print $1}')
+    CUR_VH="${VKO_H}_${VRU_H}_${ERU_H}_${semode}_${_ovl_devs}"
+    OLD_VH=$(cat "$VFS_HASH_FILE" 2>/dev/null || echo "")
+
+    if [ "$VFS_LOADED" != "1" ] || [ "$CUR_VH" != "$OLD_VH" ]; then
+      [ "$VFS_LOADED" = "1" ] && rmmod rs_vfs 2>/dev/null || true
+      [ -f "$PAYLOAD/ko/rs_vfs.ko" ] || { echo "ERR: 缺少 rs_vfs.ko"; return 4; }
+      if [ -n "$_pre_su_csv" ] && [ -n "$_pre_su_d" ] && [ -x "/data/$_pre_su_d/su" ]; then
+        insmod "$PAYLOAD/ko/rs_vfs.ko" "rules_file=$VFS_RULES" "hide_se=$_hide_se" "hide_zw=$_zw" "spoof_stat=$_ss" "se_mode=$semode" "hide_file=$PAYLOAD/extra.rules" "su_target=/data/$_pre_su_d/su" "su_uids=$_pre_su_csv" "hide_uids=$_pre_hcsv" "root_su=$RS_BIN_DIR/su" "root_rp=$RS_BIN_DIR/resetprop" 2>&1 || {
+          echo "ERR: insmod rs_vfs.ko 失败"; return 5;
+        }
+      else
+        insmod "$PAYLOAD/ko/rs_vfs.ko" "rules_file=$VFS_RULES" "hide_se=$_hide_se" "hide_zw=$_zw" "spoof_stat=$_ss" "se_mode=$semode" "hide_file=$PAYLOAD/extra.rules" "hide_uids=$_pre_hcsv" "root_su=$RS_BIN_DIR/su" "root_rp=$RS_BIN_DIR/resetprop" 2>&1 || {
+          echo "ERR: insmod rs_vfs.ko 失败"; return 5;
+        }
+      fi
+      dmesg 2>/dev/null | grep 'rs_vfs: active!' | tail -n 1 > "$VFS_STATE_FILE" 2>/dev/null || true
+      printf '%s' "$CUR_VH" > "$VFS_HASH_FILE"
     fi
-    dmesg 2>/dev/null | grep 'rs_vfs: active!' | tail -n 1 > "$VFS_STATE_FILE" 2>/dev/null || true
-    printf '%s' "$CUR_VH" > "$VFS_HASH_FILE"
   fi
 
   [ "${_d2o_need_clean:-0}" = "1" ] && cleanup_vector_dex2oat
@@ -1056,6 +1239,9 @@ apply_vfs_if_needed() {
     echo "WARN: su_ensure_runtime 失败 (rc=$?)" >&2
   fi
   sync_hide_uids_kernel
+  sync_hide_zw_kernel
+  sync_spoof_stat_kernel
+  sync_root_tools_kernel
   return 0
 }
 
@@ -1063,13 +1249,121 @@ stop_existing_nya() {
   if [ -x "$MODDIR/bin/zygiskd64" ]; then
     run_in_core "$MODDIR/bin/zygiskd64" stage soft-reboot >/dev/null 2>&1 || true
   fi
-  for p in $(pidof zygisk-ptrace64 2>/dev/null); do
-    kill -TERM "$p" 2>/dev/null || true
+  _wi=0
+  while [ "$_wi" -lt 15 ]; do
+    _alive=$(find_procs_by_exe zygiskd64)
+    _pt=$(find_procs_by_exe zygisk-ptrace64)
+    [ -z "$_alive" ] && [ -z "$_pt" ] && break
+    sleep 0.1
+    _wi=$((_wi + 1))
   done
-  sleep 0.3
-  for p in $(find_procs_by_exe zygiskd64); do
-    kill -TERM "$p" 2>/dev/null || true
+
+  for _p in $(find_procs_by_exe zygisk-ptrace64) $(find_procs_by_exe zygiskd64); do
+    kill -TERM "$_p" 2>/dev/null || true
   done
+  _wi=0
+  while [ "$_wi" -lt 10 ]; do
+    _alive=$(find_procs_by_exe zygiskd64)
+    _pt=$(find_procs_by_exe zygisk-ptrace64)
+    [ -z "$_alive" ] && [ -z "$_pt" ] && break
+    sleep 0.1
+    _wi=$((_wi + 1))
+  done
+
+  for _p in $(find_procs_by_exe zygisk-ptrace64) $(find_procs_by_exe zygiskd64); do
+    kill -KILL "$_p" 2>/dev/null || true
+  done
+  sleep 0.1
+  if [ -z "$(find_procs_by_exe zygiskd64)" ]; then
+    rm -f "$WORKDIR/init_monitor" "$WORKDIR/init_monitor.lock" 2>/dev/null || true
+  fi
+}
+
+sync_nya_core_files() {
+  _want_mode="$1"
+  if [ ! -f "$PAYLOAD/nyazygisk/bin/zygiskd64" ] || \
+     [ ! -f "$PAYLOAD/nyazygisk/bin/zygisk-ptrace64" ] || \
+     [ ! -f "$PAYLOAD/nyazygisk/lib64/libzygisk.so" ]; then
+    echo "ERR: 缺少 NyaZygisk 核心载荷"
+    return 4
+  fi
+
+  [ -d "$MODROOT/rezygisk" ] && touch "$MODROOT/rezygisk/disable" 2>/dev/null || true
+  mkdir -p /data/adb "$MODROOT" "$MODDIR/bin" "$MODDIR/lib64"
+  chcon u:object_r:adb_data_file:s0 /data/adb "$MODROOT" "$MODDIR" 2>/dev/null || true
+  chown 0:0 "$MODDIR" "$MODDIR/bin" "$MODDIR/lib64" 2>/dev/null || true
+  chmod 0755 "$MODDIR" "$MODDIR/bin" "$MODDIR/lib64"
+
+  atomic_cp "$PAYLOAD/nyazygisk/bin/zygiskd64" "$MODDIR/bin/zygiskd64" 0755 u:object_r:system_file:s0 || return 5
+  atomic_cp "$PAYLOAD/nyazygisk/bin/zygisk-ptrace64" "$MODDIR/bin/zygisk-ptrace64" 0755 u:object_r:system_file:s0 || return 5
+  atomic_cp "$PAYLOAD/nyazygisk/lib64/libzygisk.so" "$MODDIR/lib64/libzygisk.so" 0644 u:object_r:system_lib_file:s0 || return 5
+  [ -f "$PAYLOAD/nyazygisk/module.prop" ] && atomic_cp "$PAYLOAD/nyazygisk/module.prop" "$MODDIR/module.prop" 0644 ""
+
+  write_core_mode_config "$_want_mode"
+  sync_bridge_files "$_want_mode"
+  return 0
+}
+
+start_nya_monitor_sync() {
+  _want_mode="$1"
+  _old_mpids=" $(find_procs_by_exe zygiskd64 | tr '\n' ' ') "
+  cd "$MODDIR" || return 5
+  : > "$MON_LOG"
+  (
+    unset ZYGISK_ENABLED
+    exec </dev/null >>"$MON_LOG" 2>&1
+    run_in_core "$MODDIR/bin/zygiskd64" stage post-fs-data
+  ) &
+  _stage_pid=$!
+
+  _stage_done=0
+  _stage_rc=0
+  _ready=0
+  MPID=""; BRIDGE=0; TRACER=0
+  _wi=0
+  while [ "$_wi" -lt 50 ]; do
+    if [ "$_stage_done" = "0" ] && ! kill -0 "$_stage_pid" 2>/dev/null; then
+      wait "$_stage_pid" 2>/dev/null
+      _stage_rc=$?
+      _stage_done=1
+    fi
+
+    MPID=""
+    for _cand in $(find_procs_by_exe zygiskd64 1); do
+      case "$_old_mpids" in
+        *" $_cand "*) continue ;;
+      esac
+      MPID="$_cand"
+      break
+    done
+    [ -z "$MPID" ] && MPID=$(find_procs_by_exe zygiskd64 1 | head -n 1)
+
+    BRIDGE=$(get_pid1_bridge)
+    TRACER=$(get_tracer)
+
+    if [ "$_stage_done" = "1" ] && [ -n "$MPID" ]; then
+      if [ "$_want_mode" = "ptrace" ]; then
+        [ -n "$TRACER" ] && [ "$TRACER" != "0" ] && { _ready=1; break; }
+      else
+        if [ "$BRIDGE" -gt 0 ] 2>/dev/null || { [ -n "$TRACER" ] && [ "$TRACER" != "0" ]; }; then
+          _ready=1
+          break
+        fi
+      fi
+    fi
+    if [ "$_stage_done" = "1" ] && [ "$_stage_rc" != "0" ]; then
+      break
+    fi
+    sleep 0.2
+    _wi=$((_wi + 1))
+  done
+
+  if [ "$_stage_done" = "0" ]; then
+    kill -TERM "$_stage_pid" 2>/dev/null || true
+    wait "$_stage_pid" 2>/dev/null || true
+  fi
+  [ "$_ready" = "1" ] && return 0
+  return 6
 }
 
 case "$CMD" in
@@ -1078,7 +1372,7 @@ case "$CMD" in
     echo "CTX=$(cat /proc/self/attr/current 2>/dev/null)"
     echo "KERNEL=$(uname -r 2>/dev/null)"
     echo "SELINUX=$(getenforce 2>/dev/null)"
-    echo "SE_STATUS=$(od -An -tu4 -N20 /sys/fs/selinux/status 2>/dev/null | awk '{$1=$1;print}')"
+    echo "SE_STATUS=$(od -An -tu4 -N16 /sys/fs/selinux/status 2>/dev/null | tr '\n' ' ' | awk '{$1=$1;print}')"
     echo "ZF_TYPE_OK=$(check_zygisk_file_type)"
     echo "RS_CORE_OK=$(check_rs_core_domain)"
     TRACER=$(get_tracer); BRIDGE=$(get_pid1_bridge)
@@ -1105,7 +1399,7 @@ case "$CMD" in
     [ -f "$WORKDIR/config.prop" ] && grep -q '^init_agent=0' "$WORKDIR/config.prop" 2>/dev/null && CFG_MODE="ptrace"
     echo "CFG_MODE=$CFG_MODE"
 
-    Z64=$(pidof zygote64 2>/dev/null | awk '{print $1}')
+    Z64=$(get_pid1_zygote64)
     Z64_INJ=0
     [ -n "$Z64" ] && grep -qE 'libzygisk\.so|\.nz/lib64' "/proc/$Z64/maps" 2>/dev/null && Z64_INJ=1
     echo "Z64_PID=$Z64"
@@ -1120,7 +1414,7 @@ case "$CMD" in
     _open_c=0
     if [ "$_vfs_ld" = "1" ] && [ -f "$VFS_RULES" ]; then
       _vc=$(wc -l < "$VFS_RULES" 2>/dev/null | tr -d ' '); [ -z "$_vc" ] && _vc=0
-      _ec=$(awk -F'\t' '$3=="exec"{c++} END{print c+0}' "$VFS_RULES" 2>/dev/null); [ -z "$_ec" ] && _ec=0
+      _ec=$(awk -F'\t' '$3=="exec"||$3=="ovl_rep"||$3=="ovl_new"{c++} END{print c+0}' "$VFS_RULES" 2>/dev/null); [ -z "$_ec" ] && _ec=0
       _open_c=$((_vc - _ec))
     fi
     _cfg_mnt=$(cat "$PAYLOAD/.vfs_mode" 2>/dev/null | tr -d ' \r\n')
@@ -1154,63 +1448,88 @@ case "$CMD" in
     fi
     echo "SE_MODE_ACTIVE=$_se_act"
 
+    _vfs_stats=""
+    if [ "$_vfs_ld" = "1" ] && [ -r /sys/module/rs_vfs/parameters/stats ]; then
+      _vfs_stats=$(cat /sys/module/rs_vfs/parameters/stats 2>/dev/null | tr -d '\r\n')
+    fi
+    echo "VFS_STATS=$_vfs_stats"
+    echo "OVL_COUNT=$_ovl_c"
+
+    _sr_fail=0
+    if [ -s "$REBOOT_LOG" ] && grep -qE '^\[.*\] ERR:|t\+15s .*INJ=0' "$REBOOT_LOG" 2>/dev/null; then
+      grep -qE 't\+15s .*INJ=1' "$REBOOT_LOG" 2>/dev/null || _sr_fail=1
+    fi
+    echo "SOFT_REBOOT_FAILED=$_sr_fail"
+
     LOADED_CSV=""
     [ "$Z64_INJ" = "1" ] && [ -f "$LOADED_STAMP" ] && LOADED_CSV=$(tr '\n' ',' < "$LOADED_STAMP" | sed 's/,$//')
     echo "LOADED_MODS=$LOADED_CSV"
     ;;
 
   start)
+    escape_cgroup "$$"
     WANT_MODE="${ARG2:-agent}"
     VFS_MODE="${ARG3:-vfs}"
     SE_MODE="${ARG4:-bl_fast}"
     XP_HIDE="${ARG5:-1}"
 
     apply_sepolicy_if_needed || exit $?
-    apply_vfs_if_needed "$VFS_MODE" "$SE_MODE" "$XP_HIDE" || exit $?
-
-    if [ ! -f "$PAYLOAD/nyazygisk/bin/zygiskd64" ] || \
-       [ ! -f "$PAYLOAD/nyazygisk/bin/zygisk-ptrace64" ] || \
-       [ ! -f "$PAYLOAD/nyazygisk/lib64/libzygisk.so" ]; then
-      echo "ERR: 缺少 NyaZygisk 核心载荷"; exit 4
-    fi
-
-    [ -d "$MODROOT/rezygisk" ] && touch "$MODROOT/rezygisk/disable" 2>/dev/null || true
-    stop_existing_nya
-
-    mkdir -p "$MODDIR/bin" "$MODDIR/lib64"
-    chown 0:0 "$MODDIR" "$MODDIR/bin" "$MODDIR/lib64" 2>/dev/null || true
-    chmod 0755 "$MODDIR" "$MODDIR/bin" "$MODDIR/lib64"
-
-    atomic_cp "$PAYLOAD/nyazygisk/bin/zygiskd64" "$MODDIR/bin/zygiskd64" 0755 ""
-    atomic_cp "$PAYLOAD/nyazygisk/bin/zygisk-ptrace64" "$MODDIR/bin/zygisk-ptrace64" 0755 ""
-    atomic_cp "$PAYLOAD/nyazygisk/lib64/libzygisk.so" "$MODDIR/lib64/libzygisk.so" 0644 u:object_r:system_lib_file:s0
-    [ -f "$PAYLOAD/nyazygisk/module.prop" ] && atomic_cp "$PAYLOAD/nyazygisk/module.prop" "$MODDIR/module.prop" 0644 ""
-
-    write_core_mode_config "$WANT_MODE"
-    sync_bridge_files "$WANT_MODE"
     install_shims
+    apply_vfs_if_needed "$VFS_MODE" "$SE_MODE" "$XP_HIDE" || exit $?
+    stop_existing_nya
+    sync_nya_core_files "$WANT_MODE" || exit $?
 
-    cd "$MODDIR" || exit 5
-    setsid sh -c 'if [ -x /system/bin/runcon ] && printf %s u:r:rs_core:s0 >/sys/fs/selinux/context 2>/dev/null; then exec /system/bin/runcon u:r:rs_core:s0 "$1" stage post-fs-data; else exec "$1" stage post-fs-data; fi' _ "$MODDIR/bin/zygiskd64" </dev/null >"$MON_LOG" 2>&1 &
-
-    MPID=""; BRIDGE=0; TRACER=0
-    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-      MPID=$(find_procs_by_exe zygiskd64 1 | head -n 1)
-      BRIDGE=$(get_pid1_bridge)
-      TRACER=$(get_tracer)
-      if [ -n "$MPID" ] && { [ "$BRIDGE" -gt 0 ] 2>/dev/null || { [ -n "$TRACER" ] && [ "$TRACER" != "0" ]; }; }; then break; fi
-      sleep 0.2
-    done
-
-    if [ -z "$MPID" ] || { [ "$BRIDGE" -le 0 ] 2>/dev/null && { [ -z "$TRACER" ] || [ "$TRACER" = "0" ]; }; }; then
-      echo "ERR: NyaZygisk monitor 未就绪 (MPID=$MPID bridge=$BRIDGE tracer=$TRACER)"
+    if ! start_nya_monitor_sync "$WANT_MODE"; then
+      echo "ERR: NyaZygisk monitor 未就绪 (mode=$WANT_MODE MPID=$MPID bridge=$BRIDGE tracer=$TRACER stage_rc=${_stage_rc:-?})"
       cat "$MON_LOG" 2>/dev/null
       exit 6
     fi
+    rm -f "$REBOOT_LOG"
     echo "OK: NyaZygisk 已启动 (PID=$MPID)"
     ;;
 
+  stop)
+    escape_cgroup "$$"
+    stop_existing_nya
+    su_cleanup_runtime
+    cleanup_overlay
+    if lsmod 2>/dev/null | grep -q '^rs_vfs '; then
+      rmmod rs_vfs 2>/dev/null || echo "WARN: rmmod rs_vfs 失败" >&2
+    fi
+    cleanup_vector_dex2oat
+    rm -rf "$RS_BIN_DIR"
+    rm -f "$VFS_HASH_FILE" "$VFS_STATE_FILE" "$PAYLOAD/.vfs_mode"
+    echo "OK: 核心与驱动已停止"
+    ;;
+
+  sync_extra_flags)
+    _zw="${ARG2:-1}"
+    _hu="${ARG3:-1}"
+    _ss="${ARG4:-0}"
+    [ "$_zw" = "0" ] || _zw="1"
+    [ "$_hu" = "0" ] || _hu="1"
+    [ "$_ss" = "1" ] || _ss="0"
+    printf '%s' "$_zw" > "$HIDE_ZW_FILE"
+    printf '%s' "$_hu" > "$HIDE_UIDS_FILE"
+    printf '%s' "$_ss" > "$SPOOF_STAT_FILE"
+    chmod 0600 "$HIDE_ZW_FILE" "$HIDE_UIDS_FILE" "$SPOOF_STAT_FILE" 2>/dev/null || true
+    _live=0
+    if [ -d /sys/module/rs_vfs/parameters ]; then
+      sync_hide_zw_kernel
+      sync_hide_uids_kernel
+      sync_spoof_stat_kernel
+      _live=1
+    fi
+    echo "OK: zw=$_zw hide_uids=$_hu spoof_stat=$_ss live=$_live"
+    ;;
+
+  clear_logs)
+    rm -f "$REBOOT_LOG" "$MON_LOG" "$SU_LOG" "$PAYLOAD"/svc_*.log
+    echo "OK: 日志已清空"
+    ;;
+
   soft_reboot)
+    escape_cgroup "$$"
     AUTO_SCRIPTS="1"; [ "$ARG2" = "0" ] && AUTO_SCRIPTS="0"
     WANT_MODE="${ARG3:-agent}"
     VFS_MODE="${ARG4:-vfs}"
@@ -1218,54 +1537,101 @@ case "$CMD" in
     XP_HIDE="${ARG6:-1}"
 
     apply_sepolicy_if_needed || exit $?
-    apply_vfs_if_needed "$VFS_MODE" "$SE_MODE" "$XP_HIDE" || exit $?
-    [ -x "$MODDIR/bin/zygiskd64" ] || { echo "ERR: 请先启动核心"; exit 1; }
-    Z64=$(pidof zygote64 2>/dev/null | awk '{print $1}')
-    [ -n "$Z64" ] || { echo "ERR: 未找到 zygote64"; exit 2; }
-
     install_shims
-    write_core_mode_config "$WANT_MODE"
-    sync_bridge_files "$WANT_MODE"
+    apply_vfs_if_needed "$VFS_MODE" "$SE_MODE" "$XP_HIDE" || exit $?
+    OLD_Z64=$(get_pid1_zygote64)
+    [ -n "$OLD_Z64" ] || { echo "ERR: 未找到 zygote64"; exit 2; }
+    stop_existing_nya
+    sync_nya_core_files "$WANT_MODE" || exit $?
 
-    printf '#!/system/bin/sh\nPAYLOAD="%s"\nAUTO_SCRIPTS=%s\nXP_HIDE=%s\n' "$PAYLOAD" "$AUTO_SCRIPTS" "$XP_HIDE" > "$SOFT_REBOOT_SH"
+    : > "$REBOOT_LOG"
+    echo "[$(date)] soft_reboot preflight OLD_Z64=$OLD_Z64 want=$WANT_MODE auto_scripts=$AUTO_SCRIPTS xp_hide=$XP_HIDE" >> "$REBOOT_LOG"
+
+    if ! start_nya_monitor_sync "$WANT_MODE"; then
+      echo "[$(date)] ERR: 重拉 NyaZygisk monitor 失败 (MPID=$MPID bridge=$BRIDGE tracer=$TRACER stage_rc=${_stage_rc:-?})" >> "$REBOOT_LOG"
+      cat "$MON_LOG" >> "$REBOOT_LOG" 2>/dev/null || true
+      echo "ERR: 重拉 NyaZygisk monitor 失败 (mode=$WANT_MODE MPID=$MPID bridge=$BRIDGE tracer=$TRACER)"
+      cat "$MON_LOG" 2>/dev/null
+      exit 6
+    fi
+
+    MDOM=""
+    [ -n "$MPID" ] && MDOM=$(cat "/proc/$MPID/attr/current" 2>/dev/null | tr -d '\0\n')
+    echo "[$(date)] monitor ready MPID=$MPID dom=$MDOM bridge=$BRIDGE tracer=$TRACER" >> "$REBOOT_LOG"
+
+    : > "$LOADED_STAMP"
+    for d in "$MODROOT"/*; do
+      [ -d "$d" ] || continue
+      id=$(basename "$d"); case "$id" in .*|rezygisk|zygisksu) continue ;; esac
+      [ -f "$d/disable" ] && continue
+      { [ -d "$d/zygisk" ] || [ -f "$d/zn_modules.txt" ]; } && printf '%s\n' "$id" >> "$LOADED_STAMP"
+    done
+
+    if [ "$AUTO_SCRIPTS" = "1" ]; then
+      for d in "$MODROOT"/*; do
+        [ -d "$d" ] || continue
+        id=$(basename "$d"); case "$id" in .*|rezygisk|zygisksu) continue ;; esac
+        [ -f "$d/disable" ] && continue
+        if [ -f "$d/post-fs-data.sh" ]; then
+          echo "[$(date)] post-fs-data.sh: $id" >> "$REBOOT_LOG"
+          (cd "$d" && MODDIR="$d" run_in_core /system/bin/sh "$d/post-fs-data.sh") >> "$PAYLOAD/svc_${id}.log" 2>&1 || true
+        fi
+      done
+      if [ -x "$PAYLOAD/shims/resetprop" ]; then
+        for d in "$MODROOT"/*; do
+          [ -d "$d" ] || continue
+          id=$(basename "$d"); case "$id" in .*|rezygisk|zygisksu) continue ;; esac
+          [ -f "$d/disable" ] && continue
+          if [ -f "$d/system.prop" ]; then
+            echo "[$(date)] system.prop: $id" >> "$REBOOT_LOG"
+            while IFS= read -r _pline || [ -n "$_pline" ]; do
+              _pline=$(printf '%s' "$_pline" | tr -d '\r' | sed 's/^[[:space:]]*//')
+              case "$_pline" in ""|\#*) continue ;; esac
+              case "$_pline" in *=*) ;; *) continue ;; esac
+              _pk=$(printf '%s' "${_pline%%=*}" | sed 's/[[:space:]]*$//')
+              _pv=$(printf '%s' "${_pline#*=}" | sed 's/^[[:space:]]*//')
+              [ -n "$_pk" ] && "$PAYLOAD/shims/resetprop" -n "$_pk" "$_pv" >> "$REBOOT_LOG" 2>&1 || true
+            done < "$d/system.prop"
+          fi
+        done
+      fi
+    fi
+
+    D2O_REPLACED=0
+    if [ "$XP_HIDE" = "1" ] && lsmod 2>/dev/null | grep -q '^rs_vfs ' && grep -q '/apex/com.android.art/bin/dex2oat' "$VFS_RULES" 2>/dev/null; then
+      D2O_REPLACED=1
+    fi
+
+    printf '#!/system/bin/sh\nPAYLOAD="%s"\nOLD_Z64="%s"\nWANT_MODE="%s"\nAUTO_SCRIPTS="%s"\nXP_HIDE="%s"\nD2O_REPLACED="%s"\n' \
+      "$PAYLOAD" "$OLD_Z64" "$WANT_MODE" "$AUTO_SCRIPTS" "$XP_HIDE" "$D2O_REPLACED" > "$SOFT_REBOOT_SH"
     cat >> "$SOFT_REBOOT_SH" <<'EOS'
 unset LD_PRELOAD LD_LIBRARY_PATH
-export PATH="$PAYLOAD/shims:/system/bin:/system/xbin:/vendor/bin:$PATH"
+export PATH="/data/adb/.rs_bin:$PAYLOAD/shims:/system/bin:/system/xbin:/vendor/bin:$PATH"
 MODROOT="/data/adb/modules"
 MODDIR="$MODROOT/zygisksu"
-LOADED_STAMP="$PAYLOAD/.loaded_mods"
 VFS_RULES="$PAYLOAD/vfs.rules"
 LOG="$PAYLOAD/last_inject.log"
 
-find_procs_by_exe() {
-  _name="$1"
-  _want_ppid="${2:-}"
-  _pids=$(ls -l /proc/[0-9]*/exe 2>/dev/null | awk -v n="$_name" -v self="$$" '
-    $(NF-1) == "->" || $(NF-2) == "->" {
-      tgt = ($(NF-1) == "->") ? $NF : $(NF-1)
-      if (tgt ~ ("/" n "$")) {
-        for (i = 1; i <= NF; i++) {
-          if ($i ~ /^\/proc\/[0-9]+\/exe$/) {
-            p = $i
-            sub(/^\/proc\//, "", p)
-            sub(/\/exe$/, "", p)
-            if (p != self) print p
-            break
-          }
-        }
-      }
-    }')
-  for _p in $_pids; do
-    if [ -n "$_want_ppid" ]; then
-      _pp=$(awk '/^PPid:/{print $2}' "/proc/$_p/status" 2>/dev/null)
-      [ "$_pp" = "$_want_ppid" ] || continue
-    fi
-    printf '%s\n' "$_p"
+escape_cgroup() {
+  _pid="${1:-$$}"
+  if [ -w /sys/fs/cgroup/cgroup.procs ]; then
+    printf '%s\n' "$_pid" > /sys/fs/cgroup/cgroup.procs 2>/dev/null || true
+  fi
+  if grep -Eq 'uid_[1-9][0-9]*' "/proc/$_pid/cgroup" 2>/dev/null; then
+    [ -w /sys/fs/cgroup/uid_0/cgroup.procs ] && printf '%s\n' "$_pid" > /sys/fs/cgroup/uid_0/cgroup.procs 2>/dev/null || true
+  fi
+  for _cgf in /acct/cgroup.procs /acct/uid_0/tasks /dev/cpuset/cgroup.procs /dev/memcg/cgroup.procs /dev/blkio/cgroup.procs /dev/stune/cgroup.procs; do
+    [ -w "$_cgf" ] && printf '%s\n' "$_pid" > "$_cgf" 2>/dev/null || true
   done
+}
+escape_cgroup "$$"
+
+can_run_in_core() {
+  [ -x /system/bin/runcon ] && /system/bin/runcon u:r:rs_core:s0 /system/bin/sh -c : >/dev/null 2>&1
 }
 
 run_core() {
-  if [ -x /system/bin/runcon ] && printf '%s' 'u:r:rs_core:s0' >/sys/fs/selinux/context 2>/dev/null; then
+  if can_run_in_core; then
     /system/bin/runcon u:r:rs_core:s0 "$@"
   else
     "$@"
@@ -1287,83 +1653,62 @@ umount_dex2oat_ns() {
   run_ns -t "$_tpid" -m /system/bin/umount /apex/com.android.art/bin/dex2oat64 >/dev/null 2>&1 || true
 }
 
-: > "$LOG"
-OLD_Z64=$(pidof zygote64 2>/dev/null | awk '{print $1}')
-echo "[$(date)] soft_reboot OLD_Z64=$OLD_Z64 auto_scripts=$AUTO_SCRIPTS xp_hide=$XP_HIDE" >> "$LOG"
-sync
-
-run_core "$MODDIR/bin/zygiskd64" stage soft-reboot >> "$LOG" 2>&1 || true
-sleep 0.3
-for p in $(find_procs_by_exe zygiskd64); do
-  kill -TERM "$p" 2>/dev/null || true
-done
-sleep 0.2
-
-cd "$MODDIR" || exit 1
-setsid sh -c 'if [ -x /system/bin/runcon ] && printf %s u:r:rs_core:s0 >/sys/fs/selinux/context 2>/dev/null; then exec /system/bin/runcon u:r:rs_core:s0 "$1" stage post-fs-data; else exec "$1" stage post-fs-data; fi' _ "$MODDIR/bin/zygiskd64" </dev/null >"$PAYLOAD/stage.log" 2>&1 &
-
-MPID=""; BRIDGE=0; TRACER=0
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-  MPID=$(find_procs_by_exe zygiskd64 1 | head -n 1)
-  BRIDGE=$(grep -c 'sys_bridge' /proc/1/maps 2>/dev/null || true); [ -z "$BRIDGE" ] && BRIDGE=0
-  TRACER=$(awk '/^TracerPid:/{print $2}' /proc/1/status 2>/dev/null)
-  if [ -n "$MPID" ] && { [ "$BRIDGE" -gt 0 ] 2>/dev/null || { [ -n "$TRACER" ] && [ "$TRACER" != "0" ]; }; }; then break; fi
-  sleep 0.2
-done
-
-MDOM=""
-[ -n "$MPID" ] && MDOM=$(cat "/proc/$MPID/attr/current" 2>/dev/null | tr -d '\0\n')
-echo "[$(date)] monitor MPID=$MPID dom=$MDOM bridge=$BRIDGE tracer=$TRACER" >> "$LOG"
-sync
-if [ -z "$MPID" ] || { [ "$BRIDGE" -le 0 ] 2>/dev/null && { [ -z "$TRACER" ] || [ "$TRACER" = "0" ]; }; }; then
-  echo "ERR: 重拉 NyaZygisk monitor 失败" >> "$LOG"; sync; exit 1
-fi
-
-: > "$LOADED_STAMP"
-for d in "$MODROOT"/*; do
-  [ -d "$d" ] || continue
-  id=$(basename "$d"); case "$id" in .*|rezygisk|zygisksu) continue ;; esac
-  [ -f "$d/disable" ] && continue
-  { [ -d "$d/zygisk" ] || [ -f "$d/zn_modules.txt" ]; } && printf '%s\n' "$id" >> "$LOADED_STAMP"
-done
-
-if [ "$AUTO_SCRIPTS" = "1" ]; then
-  for d in "$MODROOT"/*; do
-    [ -d "$d" ] || continue
-    id=$(basename "$d"); case "$id" in .*|rezygisk|zygisksu) continue ;; esac
-    [ -f "$d/disable" ] && continue
-    if [ -f "$d/post-fs-data.sh" ]; then
-      echo "[$(date)] post-fs-data.sh: $id" >> "$LOG"
-      (cd "$d" && MODDIR="$d" run_core /system/bin/sh "$d/post-fs-data.sh") >> "$PAYLOAD/svc_${id}.log" 2>&1 || true
+get_pid1_zygote64() {
+  for _zp in $(pidof zygote64 2>/dev/null); do
+    _zpp=$(awk '/^PPid:/{print $2}' "/proc/$_zp/status" 2>/dev/null)
+    if [ "$_zpp" = "1" ]; then
+      printf '%s\n' "$_zp"
+      return 0
     fi
   done
-  if [ -x "$PAYLOAD/shims/resetprop" ]; then
-    for d in "$MODROOT"/*; do
-      [ -d "$d" ] || continue
-      id=$(basename "$d"); case "$id" in .*|rezygisk|zygisksu) continue ;; esac
-      [ -f "$d/disable" ] && continue
-      if [ -f "$d/system.prop" ]; then
-        echo "[$(date)] system.prop: $id" >> "$LOG"
-        while IFS= read -r _pline || [ -n "$_pline" ]; do
-          _pline=$(printf '%s' "$_pline" | tr -d '\r' | sed 's/^[[:space:]]*//')
-          case "$_pline" in ""|\#*) continue ;; esac
-          case "$_pline" in *=*) ;; *) continue ;; esac
-          _pk=$(printf '%s' "${_pline%%=*}" | sed 's/[[:space:]]*$//')
-          _pv=$(printf '%s' "${_pline#*=}" | sed 's/^[[:space:]]*//')
-          [ -n "$_pk" ] && "$PAYLOAD/shims/resetprop" -n "$_pk" "$_pv" >> "$LOG" 2>&1 || true
-        done < "$d/system.prop"
-      fi
-    done
+  pidof zygote64 2>/dev/null | awk '{print $1}'
+}
+
+sleep 0.2
+[ "$D2O_REPLACED" = "1" ] && umount_dex2oat_ns 1
+sync
+
+kill -TERM "$OLD_Z64" >> "$LOG" 2>&1 || true
+_wi=0; _gone=0
+while [ "$_wi" -lt 25 ]; do
+  if ! kill -0 "$OLD_Z64" 2>/dev/null; then
+    _gone=1
+    break
   fi
+  sleep 0.1
+  _wi=$((_wi + 1))
+done
+if [ "$_gone" = "0" ]; then
+  echo "[$(date)] WARN: OLD_Z64=$OLD_Z64 survived SIGTERM, sending SIGKILL" >> "$LOG"
+  kill -KILL "$OLD_Z64" >> "$LOG" 2>&1 || true
+  sleep 0.3
+fi
+if kill -0 "$OLD_Z64" 2>/dev/null; then
+  echo "[$(date)] WARN: OLD_Z64=$OLD_Z64 still alive, fallback ctl.restart zygote" >> "$LOG"
+  /system/bin/setprop ctl.restart zygote >> "$LOG" 2>&1 || true
 fi
 
-D2O_REPLACED=0
-if [ "$XP_HIDE" = "1" ] && lsmod 2>/dev/null | grep -q '^rs_vfs ' && grep -q '/apex/com.android.art/bin/dex2oat' "$VFS_RULES" 2>/dev/null; then
-  D2O_REPLACED=1
-  umount_dex2oat_ns 1
+NEW_Z64=""
+_wi=0
+while [ "$_wi" -lt 50 ]; do
+  _cand=$(get_pid1_zygote64)
+  if [ -n "$_cand" ] && [ "$_cand" != "$OLD_Z64" ]; then
+    NEW_Z64="$_cand"
+    break
+  fi
+  sleep 0.2
+  _wi=$((_wi + 1))
+done
+echo "[$(date)] new zygote64 NEW_Z64=${NEW_Z64:-none} (old=$OLD_Z64)" >> "$LOG"
+
+if [ -n "$NEW_Z64" ]; then
+  sleep 1.5
+  if ! grep -qE 'libzygisk\.so|\.nz/lib64' "/proc/$NEW_Z64/maps" 2>/dev/null; then
+    echo "[$(date)] WARN: NEW_Z64=$NEW_Z64 not injected yet, trying stage post-mount rescue" >> "$LOG"
+    run_core "$MODDIR/bin/zygiskd64" stage post-mount >> "$LOG" 2>&1 || true
+    sleep 1.0
+  fi
 fi
-sync
-kill -TERM "$OLD_Z64" >> "$LOG" 2>&1
 
 _xp_dir=""
 for _xd in "$MODROOT"/*; do
@@ -1386,9 +1731,9 @@ if [ "$AUTO_SCRIPTS" = "1" ]; then
     for vp in $(ps -eo pid,args 2>/dev/null | awk -v self="$$" '$1 != self && $2 !~ /(^|\/)?(sh|awk|grep|cat|logcat|tail|head)$/ && $0 !~ /manager/ && $0 ~ /(^|[ \/.=])(vectord|lspd)($|[ ])/ {print $1}'); do
       kill -KILL "$vp" 2>/dev/null || true
     done
-    sleep 1.2
+    sleep 0.8
   else
-    sleep 1.5
+    sleep 1.0
   fi
   for d in "$MODROOT"/*; do
     [ -d "$d" ] || continue
@@ -1397,7 +1742,11 @@ if [ "$AUTO_SCRIPTS" = "1" ]; then
     if [ -f "$d/service.sh" ]; then
       echo "[$(date)] service.sh: $id" >> "$LOG"
       : > "$PAYLOAD/svc_${id}.log"
-      (cd "$d" && MODDIR="$d" setsid sh -c 'if [ -x /system/bin/runcon ] && printf %s u:r:rs_core:s0 >/sys/fs/selinux/context 2>/dev/null; then exec /system/bin/runcon u:r:rs_core:s0 /system/bin/sh "$1"; else exec /system/bin/sh "$1"; fi' _ "$d/service.sh" </dev/null >>"$PAYLOAD/svc_${id}.log" 2>&1 &)
+      if can_run_in_core; then
+        (cd "$d" && MODDIR="$d" setsid /system/bin/runcon u:r:rs_core:s0 /system/bin/sh "$d/service.sh" </dev/null >>"$PAYLOAD/svc_${id}.log" 2>&1 &)
+      else
+        (cd "$d" && MODDIR="$d" setsid /system/bin/sh "$d/service.sh" </dev/null >>"$PAYLOAD/svc_${id}.log" 2>&1 &)
+      fi
     fi
   done
 fi
@@ -1422,18 +1771,30 @@ if [ "$AUTO_SCRIPTS" = "1" ] && [ "$D2O_REPLACED" = "1" ]; then
   echo "[$(date)] dex2oat umounted (PID1_left=$(grep -c '/apex/com.android.art/bin/dex2oat' /proc/1/mountinfo 2>/dev/null || true))" >> "$LOG"
 fi
 
-sleep 5
-Z64=$(pidof zygote64 2>/dev/null | awk '{print $1}')
-echo "[$(date)] t+6s Z64=$Z64 $(grep '^description=' "$MODDIR/module.prop" 2>/dev/null)" >> "$LOG"
+sleep 4
+Z64=$(get_pid1_zygote64)
+Z64_INJ=0
+[ -n "$Z64" ] && grep -qE 'libzygisk\.so|\.nz/lib64' "/proc/$Z64/maps" 2>/dev/null && Z64_INJ=1
+echo "[$(date)] t+6s Z64=$Z64 INJ=$Z64_INJ $(grep '^description=' "$MODDIR/module.prop" 2>/dev/null)" >> "$LOG"
 sync
 sleep 9
-Z64=$(pidof zygote64 2>/dev/null | awk '{print $1}')
-echo "[$(date)] t+15s Z64=$Z64 SE=$(od -An -tu4 -N20 /sys/fs/selinux/status 2>/dev/null | awk '{$1=$1;print}') $(grep '^description=' "$MODDIR/module.prop" 2>/dev/null)" >> "$LOG"
+Z64=$(get_pid1_zygote64)
+Z64_INJ=0
+[ -n "$Z64" ] && grep -qE 'libzygisk\.so|\.nz/lib64' "/proc/$Z64/maps" 2>/dev/null && Z64_INJ=1
+_se_st=$(od -An -tu4 -N16 /sys/fs/selinux/status 2>/dev/null | tr '\n' ' ' | awk '{$1=$1;print}')
+echo "[$(date)] t+15s Z64=$Z64 INJ=$Z64_INJ SE=$_se_st $(grep '^description=' "$MODDIR/module.prop" 2>/dev/null)" >> "$LOG"
+if [ "$Z64_INJ" != "1" ]; then
+  [ "$WANT_MODE" = "agent" ] && echo "[HINT] INJ=0: 若当前为 Agent 模式，建议到设置页切换为 Ptrace 模式后重试软重启" >> "$LOG"
+  echo "--- stage.log ---" >> "$LOG"
+  tail -n 30 "$PAYLOAD/stage.log" >> "$LOG" 2>/dev/null || true
+  echo "--- logcat ---" >> "$LOG"
+  logcat -d 2>/dev/null | grep -iE 'zygisk|nyazygisk|sys_bridge|rs_core' | tail -n 30 >> "$LOG" 2>/dev/null || true
+fi
 sync
 EOS
     chmod 0755 "$SOFT_REBOOT_SH"
-    setsid sh "$SOFT_REBOOT_SH" </dev/null >/dev/null 2>&1 &
-    echo "OK: 软重启已触发"
+    setsid /system/bin/sh "$SOFT_REBOOT_SH" </dev/null >/dev/null 2>&1 &
+    echo "OK: 软重启已触发 (monitor=$MPID, old_z64=$OLD_Z64)"
     ;;
 
   su_status)
@@ -1448,8 +1809,9 @@ EOS
     ;;
 
   su_set_uids)
+    escape_cgroup "$$"
     _csv=$(write_su_allow_file "$ARG2")
-    _se_mode="${ARG3:-bl_fast}"
+    _se_mode="${ARG3:-$(read_se_mode_cfg)}"
     if [ -n "$_csv" ]; then
       su_ensure_runtime "$_se_mode" || exit $?
     else
@@ -1640,12 +2002,22 @@ RCUST
     install_shims; export PATH="$PAYLOAD/shims:$PATH"; cd "$DEST" && run_in_core /system/bin/sh "$DEST/action.sh" 2>&1 ;;
 
   run_mod_scripts)
+    escape_cgroup "$$"
     TARGET="${ARG2:-all}"; RAN=0; install_shims; export PATH="$PAYLOAD/shims:$PATH"
     for d in "$MODROOT"/*; do
       [ -d "$d" ] || continue; id=$(basename "$d"); case "$id" in .*|rezygisk|zygisksu) continue ;; esac
       [ "$TARGET" != "all" ] && [ "$id" != "$TARGET" ] && continue; [ -f "$d/disable" ] && continue
       if [ -f "$d/post-fs-data.sh" ]; then echo "=== [$id] post-fs-data.sh ==="; (cd "$d" && MODDIR="$d" run_in_core /system/bin/sh "$d/post-fs-data.sh") 2>&1 || true; RAN=$((RAN + 1)); fi
-      if [ -f "$d/service.sh" ]; then echo "=== [$id] service.sh ==="; : > "$PAYLOAD/svc_${id}.log"; (cd "$d" && MODDIR="$d" setsid run_in_core /system/bin/sh "$d/service.sh" </dev/null >>"$PAYLOAD/svc_${id}.log" 2>&1 &) ; RAN=$((RAN + 1)); fi
+      if [ -f "$d/service.sh" ]; then
+        echo "=== [$id] service.sh ==="
+        : > "$PAYLOAD/svc_${id}.log"
+        if can_run_in_core; then
+          (cd "$d" && MODDIR="$d" setsid /system/bin/runcon u:r:rs_core:s0 /system/bin/sh "$d/service.sh" </dev/null >>"$PAYLOAD/svc_${id}.log" 2>&1 &)
+        else
+          (cd "$d" && MODDIR="$d" setsid /system/bin/sh "$d/service.sh" </dev/null >>"$PAYLOAD/svc_${id}.log" 2>&1 &)
+        fi
+        RAN=$((RAN + 1))
+      fi
     done; echo "OK: 已触发 $RAN 个模块脚本" ;;
 
   read_sepolicy)
@@ -1655,10 +2027,32 @@ RCUST
     ID="$ARG2"; valid_mod_id "$ID" || exit 1; F="$PAYLOAD/svc_${ID}.log"; [ -f "$F" ] && tail -n 120 "$F" || echo "(暂无脚本日志)" ;;
 
   logs)
-    echo "=== 最近软重启注入日志 ==="; [ -f "$REBOOT_LOG" ] && cat "$REBOOT_LOG" || echo "(暂无)"; echo ""
-    echo "=== NyaZygisk 阶段日志 ==="; [ -f "$MON_LOG" ] && tail -n 20 "$MON_LOG" || echo "(暂无)"; echo ""
+    echo "=== 实时进程与注入快照 ==="
+    _lz=$(get_pid1_zygote64)
+    _linj=0; [ -n "$_lz" ] && grep -qE 'libzygisk\.so|\.nz/lib64' "/proc/$_lz/maps" 2>/dev/null && _linj=1
+    _lmon=$(find_procs_by_exe zygiskd64 1 | tr '\n' ',' | sed 's/,$//')
+    _lsud=$(get_su_daemon_pid)
+    echo "Z64=$_lz INJ=$_linj TRACER=$(get_tracer) BRIDGE=$(get_pid1_bridge) MON=$_lmon SUD=$_lsud"
+    if [ -r /sys/module/rs_vfs/parameters/stats ]; then
+      echo ""
+      echo "=== rs_vfs 实时统计 ==="
+      cat /sys/module/rs_vfs/parameters/stats 2>/dev/null
+      echo "hide_zw=$(cat /sys/module/rs_vfs/parameters/hide_zw 2>/dev/null) spoof_stat=$(cat /sys/module/rs_vfs/parameters/spoof_stat 2>/dev/null) hide_uids=$(cat /sys/module/rs_vfs/parameters/hide_uids 2>/dev/null) su_uids=$(cat /sys/module/rs_vfs/parameters/su_uids 2>/dev/null)"
+    fi
+    if [ -s "$OVL_LIST" ]; then
+      echo "OVL_MOUNTS:"
+      cat "$OVL_LIST" 2>/dev/null
+    fi
+    echo ""
+    echo "=== 最近软重启注入日志 ==="; [ -f "$REBOOT_LOG" ] && cat "$REBOOT_LOG" || echo "(暂无)"
+    if [ -s "$MON_LOG" ]; then
+      echo ""
+      echo "=== NyaZygisk 阶段日志 ==="
+      tail -n 40 "$MON_LOG"
+    fi
+    echo ""
     echo "=== dmesg (rz_sepolicy / rs_vfs) ==="; dmesg 2>/dev/null | grep -E 'rz_sepolicy|rs_vfs' | tail -n 25; echo ""
-    echo "=== logcat (zygisk/nya) ==="; logcat -d 2>/dev/null | grep -ivE 'AccessibilityWindowManager|ContextAware|Typeface|Font' | grep -iE 'zygisk|nyazygisk|sys_bridge' | tail -n 30 ;;
+    echo "=== logcat (zygisk/nya) ==="; logcat -d 2>/dev/null | grep -ivE 'AccessibilityWindowManager|ContextAware|Typeface|Font' | grep -iE 'zygisk|nyazygisk|sys_bridge|rs_core' | tail -n 30 ;;
 
   *) echo "unknown cmd: $CMD"; exit 1 ;;
 esac

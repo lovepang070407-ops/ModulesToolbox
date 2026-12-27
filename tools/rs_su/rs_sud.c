@@ -24,6 +24,7 @@
 #define MAX_ALLOW_UIDS 512
 
 static char g_allow_path[512] = "";
+static char g_bin_dir[512] = "";
 static uid_t g_allow_uids[MAX_ALLOW_UIDS];
 static size_t g_allow_count = 0;
 static struct timespec g_allow_mtime = {0, 0};
@@ -404,7 +405,8 @@ static void handle_client(int conn_fd) {
     char *shell = read_fixed_str(conn_fd, hdr.shell_len, RS_SU_MAX_SHELL);
     char *cwd = read_fixed_str(conn_fd, hdr.cwd_len, RS_SU_MAX_CWD);
     char *cmd = read_fixed_str(conn_fd, hdr.cmd_len, RS_SU_MAX_CMD);
-    if (!shell || !cwd || !cmd) _exit(1);
+    char *ctx = read_fixed_str(conn_fd, hdr.ctx_len, RS_SU_MAX_CTX);
+    if (!shell || !cwd || !cmd || !ctx) _exit(1);
     if (!shell[0]) {
         free(shell);
         shell = strdup("/system/bin/sh");
@@ -513,11 +515,10 @@ static void handle_client(int conn_fd) {
         umask((mode_t)(hdr.umask_val & 0777U));
         if (cwd[0]) (void)chdir(cwd);
 
-        if (hdr.target_uid == 2000U && strcmp(shell, "/system/bin/sh") == 0) {
+        if (ctx[0]) {
             int efd = open("/proc/self/attr/exec", O_WRONLY | O_CLOEXEC);
             if (efd >= 0) {
-                const char *sh_ctx = "u:r:shell:s0";
-                ssize_t wr = write(efd, sh_ctx, strlen(sh_ctx));
+                ssize_t wr = write(efd, ctx, strlen(ctx));
                 (void)wr;
                 close(efd);
             }
@@ -556,14 +557,17 @@ static void handle_client(int conn_fd) {
 
         char *exec_env[RS_SU_MAX_ENV + 16];
         size_t ei = 0;
-        bool has_path = false;
+        const char *orig_path = NULL;
         if (hdr.flags & RS_SU_FLAG_PRESERVE_ENV) {
             for (uint32_t i = 0; i < hdr.envc && ei < RS_SU_MAX_ENV; i++) {
                 if (strncmp(in_env[i], "LD_PRELOAD=", 11) == 0 ||
                     strncmp(in_env[i], "LD_LIBRARY_PATH=", 16) == 0) {
                     continue;
                 }
-                if (strncmp(in_env[i], "PATH=", 5) == 0) has_path = true;
+                if (strncmp(in_env[i], "PATH=", 5) == 0) {
+                    orig_path = in_env[i] + 5;
+                    continue;
+                }
                 exec_env[ei++] = in_env[i];
             }
         } else {
@@ -585,7 +589,7 @@ static void handle_client(int conn_fd) {
             "STANDALONE_SYSTEMSERVER_JARS=",
             NULL
         };
-        for (int k = 0; fallback_keys[k]; k++) {
+        for (int k = 0; k < 4; k++) {
             size_t plen = strlen(fallback_keys[k]);
             bool present = false;
             for (size_t i = 0; i < ei; i++) {
@@ -602,9 +606,22 @@ static void handle_client(int conn_fd) {
         char shell_env[RS_SU_MAX_SHELL + 8];
         snprintf(shell_env, sizeof(shell_env), "SHELL=%s", shell);
         exec_env[ei++] = shell_env;
-        if (!has_path) {
-            exec_env[ei++] = "PATH=/system/bin:/system/xbin:/vendor/bin:/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin";
+        char path_env[1024];
+        if (orig_path && orig_path[0]) {
+            if (g_bin_dir[0] && hdr.target_uid == 0 && !strstr(orig_path, g_bin_dir)) {
+                snprintf(path_env, sizeof(path_env), "PATH=%s:%s", orig_path, g_bin_dir);
+            } else {
+                snprintf(path_env, sizeof(path_env), "PATH=%s", orig_path);
+            }
+        } else if (g_bin_dir[0] && hdr.target_uid == 0) {
+            snprintf(path_env, sizeof(path_env),
+                     "PATH=%s:/system/bin:/system/xbin:/vendor/bin:/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin",
+                     g_bin_dir);
+        } else {
+            snprintf(path_env, sizeof(path_env),
+                     "PATH=/system/bin:/system/xbin:/vendor/bin:/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin");
         }
+        exec_env[ei++] = path_env;
         exec_env[ei] = NULL;
 
         execve(shell, exec_argv, exec_env);
@@ -729,6 +746,8 @@ int main(int argc, char **argv) {
             snprintf(g_allow_path, sizeof(g_allow_path), "%s", argv[++i]);
         } else if (strcmp(argv[i], "--pidfile") == 0 && i + 1 < argc) {
             pidfile = argv[++i];
+        } else if (strcmp(argv[i], "--bin-dir") == 0 && i + 1 < argc) {
+            snprintf(g_bin_dir, sizeof(g_bin_dir), "%s", argv[++i]);
         }
     }
 

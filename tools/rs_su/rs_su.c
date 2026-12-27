@@ -98,13 +98,12 @@ static int ensure_valid_fd(int target_fd, int *opened_fd) {
 static int run_local_root_shim(uint32_t target_uid, uint32_t target_gid,
                                const uint32_t *supp_gids, uint32_t supp_count,
                                uint32_t flags, const char *shell,
-                               const char *cmd, char *const *extra_args,
-                               uint32_t extra_argc) {
-    if (target_uid == 2000U && strcmp(shell, "/system/bin/sh") == 0) {
+                               const char *cmd, const char *ctx,
+                               char *const *extra_args, uint32_t extra_argc) {
+    if (ctx && ctx[0]) {
         int efd = open("/proc/self/attr/exec", O_WRONLY | O_CLOEXEC);
         if (efd >= 0) {
-            const char *sh_ctx = "u:r:shell:s0";
-            ssize_t wr = write(efd, sh_ctx, strlen(sh_ctx));
+            ssize_t wr = write(efd, ctx, strnlen(ctx, RS_SU_MAX_CTX - 1));
             (void)wr;
             close(efd);
         }
@@ -179,6 +178,7 @@ int main(int argc, char **argv) {
     uint32_t flags = 0;
     const char *shell = "/system/bin/sh";
     const char *cmd = NULL;
+    const char *ctx = NULL;
     char *extra_args[RS_SU_MAX_ARGS];
     uint32_t extra_argc = 0;
     bool got_user = false;
@@ -255,7 +255,7 @@ int main(int argc, char **argv) {
                     }
                 }
             } else if (strcmp(a, "-Z") == 0 || strcmp(a, "--context") == 0) {
-                if (i + 1 < argc) i++; /* accepted for compatibility */
+                if (i + 1 < argc) ctx = argv[++i];
             } else if (a[1] != '-' && a[1] != 'c' &&
                        strspn(a + 1, "lpmM") == strlen(a + 1)) {
                 for (const char *p = a + 1; *p; p++) {
@@ -289,7 +289,7 @@ int main(int argc, char **argv) {
 
     if (unconfigured) {
         return run_local_root_shim(target_uid, target_gid, supp_gids, supp_count,
-                                   flags, shell, cmd, extra_args, extra_argc);
+                                   flags, shell, cmd, ctx, extra_args, extra_argc);
     }
 
     char cwd[RS_SU_MAX_CWD];
@@ -318,6 +318,7 @@ int main(int argc, char **argv) {
     hdr.cmd_len = cmd ? (uint32_t)strnlen(cmd, RS_SU_MAX_CMD - 1) : 0;
     hdr.argc = extra_argc;
     hdr.envc = envc;
+    hdr.ctx_len = (ctx && ctx[0]) ? (uint32_t)strnlen(ctx, RS_SU_MAX_CTX - 1) : 0;
 
     size_t sock_len = strnlen(sock_name, RS_SU_SLOT_LEN - 1);
     if (sock_len == 0) {
@@ -398,6 +399,7 @@ int main(int argc, char **argv) {
     if (hdr.shell_len > 0 && write_all(fd, shell, hdr.shell_len) < 0) goto fail;
     if (hdr.cwd_len > 0 && write_all(fd, cwd, hdr.cwd_len) < 0) goto fail;
     if (hdr.cmd_len > 0 && write_all(fd, cmd, hdr.cmd_len) < 0) goto fail;
+    if (hdr.ctx_len > 0 && write_all(fd, ctx, hdr.ctx_len) < 0) goto fail;
     for (uint32_t i = 0; i < extra_argc; i++) {
         if (!write_lp_str(fd, extra_args[i])) goto fail;
     }

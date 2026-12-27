@@ -71,7 +71,7 @@ fun TerminalScreen(onClose: () -> Unit) {
                 val os = p.outputStream
                 val initScript =
                     "unset LD_PRELOAD LD_LIBRARY_PATH\n" +
-                    "export PATH=${RootShell.shQuote("${RzManager.getPayloadDir(context)}/shims")}:/system/bin:/system/xbin:/vendor/bin:\$PATH\n" +
+                    "export PATH=/data/adb/.rs_bin:${RootShell.shQuote("${RzManager.getPayloadDir(context)}/shims")}:/system/bin:/system/xbin:/vendor/bin:\$PATH\n" +
                     "if [ -x /system/bin/runcon ] && printf '%s' 'u:r:rs_core:s0' >/sys/fs/selinux/context 2>/dev/null; then " +
                     "exec /system/bin/runcon u:r:rs_core:s0 /system/bin/sh; else exec /system/bin/sh; fi\n"
                 os.write(initScript.toByteArray(Charsets.UTF_8))

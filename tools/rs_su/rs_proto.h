@@ -13,6 +13,7 @@
 #define RS_SU_FLAG_MOUNT_MASTER (1U << 2)
 
 #define RS_SU_MAX_SHELL     256U
+#define RS_SU_MAX_CTX       128U
 #define RS_SU_MAX_CWD       4096U
 #define RS_SU_MAX_CMD       65536U
 #define RS_SU_MAX_ARGS      128U
@@ -35,6 +36,7 @@ struct rs_su_hdr {
     uint32_t cmd_len;
     uint32_t argc;
     uint32_t envc;
+    uint32_t ctx_len;
 };
 
 #endif

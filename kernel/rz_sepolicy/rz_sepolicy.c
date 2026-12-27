@@ -629,6 +629,61 @@ static const struct rz_rule rz_rules[] = {
 	{ "shell", "rs_core", "unix_stream_socket", NULL },
 	{ "shell", "rs_core", "unix_dgram_socket",  NULL },
 
+	/* --- 1b. 其他可能 RootShell 域 (su / kernel / init) -> rs_core 切换桥 --- */
+	{ "su", "su",       "process", "setexec" },
+	{ "su", "su",       "process", "setcurrent" },
+	{ "su", "rs_core",  "process", "transition" },
+	{ "su", "rs_core",  "process", "dyntransition" },
+	{ "su", "rs_core",  "process", "siginh" },
+	{ "su", "rs_core",  "process", "rlimitinh" },
+	{ "su", "rs_core",  "process", "noatsecure" },
+	{ "su", "rs_core",  "process", "sigchld" },
+	{ "su", "rs_core",  "process", "signal" },
+	{ "su", "rs_core",  "process", "sigkill" },
+	{ "su", "rs_core",  "fd",      "use" },
+	{ "su", "rs_core",  "fifo_file",          NULL },
+	{ "su", "rs_core",  "unix_stream_socket", NULL },
+	{ "su", "rs_core",  "unix_dgram_socket",  NULL },
+	{ "rs_core", "su",  "fd",                 "use" },
+	{ "rs_core", "su",  "fifo_file",          NULL },
+	{ "rs_core", "su",  "unix_stream_socket", NULL },
+	{ "rs_core", "su",  "unix_dgram_socket",  NULL },
+	{ "rs_core", "su",  "process",            "sigchld" },
+	{ "kernel", "kernel",  "process", "setexec" },
+	{ "kernel", "kernel",  "process", "setcurrent" },
+	{ "kernel", "rs_core", "process", "transition" },
+	{ "kernel", "rs_core", "process", "dyntransition" },
+	{ "kernel", "rs_core", "process", "siginh" },
+	{ "kernel", "rs_core", "process", "rlimitinh" },
+	{ "kernel", "rs_core", "process", "noatsecure" },
+	{ "kernel", "rs_core", "process", "sigchld" },
+	{ "kernel", "rs_core", "process", "signal" },
+	{ "kernel", "rs_core", "process", "sigkill" },
+	{ "kernel", "rs_core", "fd",      "use" },
+	{ "kernel", "rs_core", "fifo_file",          NULL },
+	{ "kernel", "rs_core", "unix_stream_socket", NULL },
+	{ "kernel", "rs_core", "unix_dgram_socket",  NULL },
+	{ "rs_core", "kernel", "fd",                 "use" },
+	{ "rs_core", "kernel", "fifo_file",          NULL },
+	{ "rs_core", "kernel", "unix_stream_socket", NULL },
+	{ "rs_core", "kernel", "unix_dgram_socket",  NULL },
+	{ "rs_core", "kernel", "process",            "sigchld" },
+	{ "init", "init",      "process", "setexec" },
+	{ "init", "init",      "process", "setcurrent" },
+	{ "init", "rs_core",   "process", "transition" },
+	{ "init", "rs_core",   "process", "dyntransition" },
+	{ "init", "rs_core",   "process", "siginh" },
+	{ "init", "rs_core",   "process", "rlimitinh" },
+	{ "init", "rs_core",   "process", "noatsecure" },
+	{ "init", "rs_core",   "process", "sigchld" },
+	{ "init", "rs_core",   "process", "signal" },
+	{ "init", "rs_core",   "process", "sigkill" },
+	{ "init", "rs_core",   "fd",      "use" },
+	{ "init", "rs_core",   "fifo_file",          NULL },
+	{ "rs_core", "init",   "fd",                 "use" },
+	{ "rs_core", "init",   "fifo_file",          NULL },
+	{ "rs_core", "init",   "process",            "sigchld" },
+
 	/* --- 2. 专属高兼容守护域 rs_core（类 KernelSU u:r:ksu:s0，保持 Enforcing=1） --- */
 	{ "rs_core", "rs_core",                "process",            NULL },
 	{ "rs_core", "rs_core",                "capability",         NULL },
@@ -758,6 +813,7 @@ static const struct rz_rule rz_rules[] = {
 	{ "zygote",        "zygote",             "process",            "execmem" },
 	{ "zygote",        "adb_data_file",      "dir",                NULL },
 	{ "zygote",        "adb_data_file",      "file",               NULL },
+	{ "zygote",        "adb_data_file",      "lnk_file",           NULL },
 	{ "zygote",        "proc",               "file",               "read" },
 	{ "zygote",        "proc",               "file",               "open" },
 	{ "zygote",        "tmpfs",              "file",               NULL },
@@ -815,6 +871,12 @@ static const struct rz_rule rz_rules[] = {
 	{ "keystore",      "hal_keymint_service","service_manager",    "find" },
 };
 
+static const struct rz_rule rz_dontaudit_rules[] = {
+	{ "domain", "rs_core", "dir",      NULL },
+	{ "domain", "rs_core", "file",     NULL },
+	{ "domain", "rs_core", "lnk_file", NULL },
+};
+
 static void rz_flush_avc(struct selinux_policy *pol)
 {
 	u32 seqno = pol->latest_granting;
@@ -859,6 +921,18 @@ static int __init rz_sepolicy_init(void)
 	for (i = 0; i < ARRAY_SIZE(rz_rules); i++) {
 		ret = rz_add_allow_one(db, rz_rules[i].src, rz_rules[i].tgt,
 				       rz_rules[i].cls, rz_rules[i].perm);
+		if (ret < 0)
+			goto out_unlock;
+		if (ret > 0)
+			applied++;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(rz_dontaudit_rules); i++) {
+		ret = rz_add_av_rule(db, rz_dontaudit_rules[i].src,
+				     rz_dontaudit_rules[i].tgt,
+				     rz_dontaudit_rules[i].cls,
+				     rz_dontaudit_rules[i].perm,
+				     AVTAB_AUDITDENY, true);
 		if (ret < 0)
 			goto out_unlock;
 		if (ret > 0)

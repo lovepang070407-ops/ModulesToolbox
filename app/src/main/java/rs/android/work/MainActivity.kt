@@ -112,8 +112,12 @@ fun ModulesToolboxApp() {
     var vfsMode by remember { mutableStateOf(RzManager.getVfsMode(context)) }
     var seMode by remember { mutableStateOf(RzManager.getSeMode(context)) }
     var xpHide by remember { mutableStateOf(RzManager.getXpHide(context)) }
+    var hideZw by remember { mutableStateOf(RzManager.getHideZw(context)) }
+    var hideUids by remember { mutableStateOf(RzManager.getHideUids(context)) }
+    var spoofStat by remember { mutableStateOf(RzManager.getSpoofStat(context)) }
 
     var showSoftRebootConfirm by remember { mutableStateOf(false) }
+    var showStopConfirm by remember { mutableStateOf(false) }
     var showPowerMenu by remember { mutableStateOf(false) }
     var showTerminal by remember { mutableStateOf(false) }
     var rebootConfirm by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -219,6 +223,10 @@ fun ModulesToolboxApp() {
                     pendingReboot = false
                     settingsDirty = false
                     Toast.makeText(context, context.getString(R.string.soft_reboot_started), Toast.LENGTH_SHORT).show()
+                    scope.launch {
+                        kotlinx.coroutines.delay(4500L)
+                        refreshAll(alsoModules = true)
+                    }
                 } else {
                     val body = (r.stdout + if (r.stderr.isNotBlank()) "\n${r.stderr}" else "").trim()
                     outputDialog = context.getString(R.string.soft_reboot_failed) to body.ifBlank { "exit=${r.code}" }
@@ -480,6 +488,49 @@ fun ModulesToolboxApp() {
         )
     }
 
+    if (showStopConfirm) {
+        val isZhDlg = Locale.getDefault().language == "zh"
+        AlertDialog(
+            onDismissRequest = { showStopConfirm = false },
+            title = { Text(if (isZhDlg) "停止核心与驱动" else "Stop Core & Driver") },
+            text = {
+                Text(
+                    if (isZhDlg) "将停止 NyaZygisk 与白名单 SU 守护进程，并卸载 OverlayFS 与 rs_vfs 内核模块。"
+                    else "This will stop NyaZygisk and SU daemon, unmount OverlayFS, and unload rs_vfs.ko."
+                )
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        showStopConfirm = false
+                        if (isBusy) return@Button
+                        scope.launch {
+                            busyText = if (isZhDlg) "正在停止核心与驱动..." else "Stopping core & driver..."
+                            try {
+                                val r = withContext(Dispatchers.IO) { RzManager.stopCore(context) }
+                                if (r.code == 0) {
+                                    Toast.makeText(
+                                        context,
+                                        if (isZhDlg) "核心与驱动已停止" else "Core & driver stopped",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } else {
+                                    val body = (r.stdout + if (r.stderr.isNotBlank()) "\n${r.stderr}" else "").trim()
+                                    outputDialog = (if (isZhDlg) "停止失败" else "Stop Failed") to body.ifBlank { "exit=${r.code}" }
+                                }
+                            } finally {
+                                busyText = null
+                            }
+                            refreshAll(alsoModules = true)
+                        }
+                    }
+                ) { Text(if (isZhDlg) "确认停止" else "Stop") }
+            },
+            dismissButton = { TextButton(onClick = { showStopConfirm = false }) { Text(stringResource(R.string.cancel)) } }
+        )
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -548,6 +599,7 @@ fun ModulesToolboxApp() {
                     icon = { Icon(Icons.Rounded.Extension, contentDescription = null) },
                     label = { Text(stringResource(R.string.tab_modules)) }
                 )
+                val isZhNav = Locale.getDefault().language == "zh"
                 NavigationBarItem(
                     selected = currentTab == 2,
                     onClick = {
@@ -568,19 +620,28 @@ fun ModulesToolboxApp() {
                         }
                     },
                     icon = { Icon(Icons.Rounded.AdminPanelSettings, contentDescription = null) },
-                    label = { Text(stringResource(R.string.tab_app_access)) }
+                    label = { Text(if (isZhNav) "授权" else "Access", maxLines = 1, softWrap = false) }
                 )
                 NavigationBarItem(
                     selected = currentTab == 3,
                     onClick = {
                         currentTab = 3
+                        if (suOk) refreshAll()
+                    },
+                    icon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
+                    label = { Text(if (isZhNav) "其他" else "Other", maxLines = 1, softWrap = false) }
+                )
+                NavigationBarItem(
+                    selected = currentTab == 4,
+                    onClick = {
+                        currentTab = 4
                         if (suOk) {
                             refreshAll()
                             scope.launch { logsText = withContext(Dispatchers.IO) { RzManager.fetchLogs(context) } }
                         }
                     },
                     icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
-                    label = { Text(stringResource(R.string.tab_settings)) }
+                    label = { Text(stringResource(R.string.tab_settings), maxLines = 1, softWrap = false) }
                 )
             }
         }
@@ -656,7 +717,15 @@ fun ModulesToolboxApp() {
                             refreshAll(alsoModules = true)
                         }
                     },
-                    onSoftReboot = { if (!isBusy) showSoftRebootConfirm = true }
+                    onSoftReboot = { if (!isBusy) showSoftRebootConfirm = true },
+                    onStopCore = { if (!isBusy) showStopConfirm = true },
+                    onInspectFailedLogs = {
+                        if (isBusy) return@HomeTab
+                        scope.launch {
+                            val txt = withContext(Dispatchers.IO) { RzManager.fetchLogs(context) }
+                            outputDialog = context.getString(R.string.settings_logs_title) to txt.ifBlank { context.getString(R.string.logs_empty) }
+                        }
+                    }
                 )
 
                 1 -> ModulesTab(
@@ -796,15 +865,115 @@ fun ModulesToolboxApp() {
                     }
                 )
 
-                3 -> SettingsTab(
+                3 -> OtherTab(
+                    seMode = seMode,
+                    xpHide = xpHide,
+                    hideZw = hideZw,
+                    hideUids = hideUids,
+                    spoofStat = spoofStat,
+                    vfsLoaded = rzStatus?.vfsLoaded == true,
+                    seModeActive = rzStatus?.seModeActive ?: "off",
+                    vfsStats = rzStatus?.vfsStats ?: "",
+                    ovlCount = rzStatus?.ovlCount ?: 0,
+                    settingsDirty = settingsDirty && rzStatus?.monitorRunning == true,
+                    onSoftReboot = { if (!isBusy) showSoftRebootConfirm = true },
+                    onChangeSeMode = { sm ->
+                        if (seMode != sm) {
+                            seMode = sm
+                            RzManager.setSeMode(context, sm)
+                            settingsDirty = true
+                        }
+                        Toast.makeText(context, context.getString(R.string.toast_se_mode_switched, sm), Toast.LENGTH_SHORT).show()
+                    },
+                    onToggleXpHide = { enabled ->
+                        xpHide = enabled
+                        RzManager.setXpHide(context, enabled)
+                        settingsDirty = true
+                        Toast.makeText(
+                            context,
+                            context.getString(if (enabled) R.string.toast_xp_hide_on else R.string.toast_xp_hide_off),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    },
+                    onToggleHideZw = { enabled ->
+                        hideZw = enabled
+                        val isZhCur = Locale.getDefault().language == "zh"
+                        if (!suOk) {
+                            RzManager.setHideZw(context, enabled)
+                            Toast.makeText(
+                                context,
+                                if (isZhCur) "已保存（连接 SU 启动后生效）" else "Saved (active on start)",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            scope.launch {
+                                val r = withContext(Dispatchers.IO) { RzManager.applyExtraFlags(context, enabled, hideUids, spoofStat) }
+                                val msg = if (r.code == 0 && "live=1" in r.stdout) {
+                                    if (isZhCur) "零宽字符拦截已实时${if (enabled) "开启" else "关闭"}"
+                                    else "Zero-width guard ${if (enabled) "enabled" else "disabled"} live"
+                                } else {
+                                    if (isZhCur) "已保存，启动核心后生效" else "Saved (active when core starts)"
+                                }
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                refreshAll()
+                            }
+                        }
+                    },
+                    onToggleHideUids = { enabled ->
+                        hideUids = enabled
+                        val isZhCur = Locale.getDefault().language == "zh"
+                        if (!suOk) {
+                            RzManager.setHideUids(context, enabled)
+                            Toast.makeText(
+                                context,
+                                if (isZhCur) "已保存（连接 SU 启动后生效）" else "Saved (active on start)",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            scope.launch {
+                                val r = withContext(Dispatchers.IO) { RzManager.applyExtraFlags(context, hideZw, enabled, spoofStat) }
+                                val msg = if (r.code == 0 && "live=1" in r.stdout) {
+                                    if (isZhCur) "UID 探测隐藏已实时${if (enabled) "开启" else "关闭"}"
+                                    else "UID hiding ${if (enabled) "enabled" else "disabled"} live"
+                                } else {
+                                    if (isZhCur) "已保存，启动核心后生效" else "Saved (active when core starts)"
+                                }
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                refreshAll()
+                            }
+                        }
+                    },
+                    onToggleSpoofStat = { enabled ->
+                        spoofStat = enabled
+                        val isZhCur = Locale.getDefault().language == "zh"
+                        if (!suOk) {
+                            RzManager.setSpoofStat(context, enabled)
+                            Toast.makeText(
+                                context,
+                                if (isZhCur) "已保存（连接 SU 启动后生效）" else "Saved (active on start)",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            scope.launch {
+                                val r = withContext(Dispatchers.IO) { RzManager.applyExtraFlags(context, hideZw, hideUids, enabled) }
+                                val msg = if (r.code == 0 && "live=1" in r.stdout) {
+                                    if (isZhCur) "VFS 属性伪造已实时${if (enabled) "开启" else "关闭"}"
+                                    else "VFS stat spoofing ${if (enabled) "enabled" else "disabled"} live"
+                                } else {
+                                    if (isZhCur) "已保存，启动核心后生效" else "Saved (active when core starts)"
+                                }
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                refreshAll()
+                            }
+                        }
+                    }
+                )
+
+                4 -> SettingsTab(
                     suOk = suOk,
                     suPath = suPath,
                     coreMode = coreMode,
-                    seMode = seMode,
                     vfsMode = vfsMode,
-                    xpHide = xpHide,
-                    vfsLoaded = rzStatus?.vfsLoaded == true,
-                    seModeActive = rzStatus?.seModeActive ?: "off",
                     settingsDirty = settingsDirty && rzStatus?.monitorRunning == true,
                     pid1BridgeActive = (rzStatus?.pid1Bridge ?: 0) > 0,
                     autoModScripts = autoModScripts,
@@ -824,41 +993,33 @@ fun ModulesToolboxApp() {
                         }
                         Toast.makeText(context, tip, Toast.LENGTH_LONG).show()
                     },
-                    onChangeSeMode = { sm ->
-                        if (seMode != sm) {
-                            seMode = sm
-                            RzManager.setSeMode(context, sm)
-                            settingsDirty = true
-                        }
-                        Toast.makeText(context, context.getString(R.string.toast_se_mode_switched, sm), Toast.LENGTH_SHORT).show()
-                    },
-                    onToggleXpHide = { enabled ->
-                        xpHide = enabled
-                        RzManager.setXpHide(context, enabled)
-                        settingsDirty = true
-                        Toast.makeText(
-                            context,
-                            context.getString(if (enabled) R.string.toast_xp_hide_on else R.string.toast_xp_hide_off),
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    },
                     onChangeVfsMode = { vm ->
                         if (vfsMode != vm) {
                             vfsMode = vm
                             RzManager.setVfsMode(context, vm)
                             settingsDirty = true
                         }
-                        val resId = when (vm) {
-                            "overlay" -> R.string.toast_vfs_ofs
-                            "both" -> R.string.toast_vfs_both
-                            else -> R.string.toast_vfs_vfs
+                        val isZhCur = Locale.getDefault().language == "zh"
+                        val msg = when (vm) {
+                            "overlay" -> context.getString(R.string.toast_vfs_ofs)
+                            "both" -> if (isZhCur) "已切换挂载模式为 V/OFS（软重启生效）" else "Switched mount mode to V/OFS (soft reboot to apply)"
+                            else -> context.getString(R.string.toast_vfs_vfs)
                         }
-                        Toast.makeText(context, context.getString(resId), Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                     },
                     onToggleAutoModScripts = { autoModScripts = it; RzManager.setAutoModScripts(context, it) },
                     onChangeSu = {
                         manualSuReason = context.getString(R.string.su_change_reason)
                         showManualSuDialog = true
+                    },
+                    onClearLogs = {
+                        scope.launch {
+                            val r = withContext(Dispatchers.IO) { RzManager.clearLogs(context) }
+                            if (r.code == 0) {
+                                logsText = ""
+                                refreshAll()
+                            }
+                        }
                     },
                     onRefreshLogs = {
                         scope.launch { logsText = withContext(Dispatchers.IO) { RzManager.fetchLogs(context) } }
@@ -889,8 +1050,11 @@ private fun HomeTab(
     onAutoRetrySu: () -> Unit,
     onRefreshStatus: () -> Unit,
     onStartCore: () -> Unit,
-    onSoftReboot: () -> Unit
+    onSoftReboot: () -> Unit,
+    onStopCore: () -> Unit,
+    onInspectFailedLogs: () -> Unit
 ) {
+    val isZh = remember { Locale.getDefault().language == "zh" }
     val isRunning = status?.monitorRunning == true
     val cardColor = when {
         status?.injected == true -> Color(0xFF1B3A2B)
@@ -969,14 +1133,53 @@ private fun HomeTab(
             }
         }
 
+        if (status?.softRebootFailed == true) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF4A2222))
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        if (isZh) "检测到上次软重启注入异常 (INJ=0)" else "Last soft-reboot injection failed (INJ=0)",
+                        color = Color(0xFFEF9A9A),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp)
+                    )
+                    TextButton(enabled = !isBusy, onClick = onInspectFailedLogs) {
+                        Text(
+                            if (isZh) "查看失败日志" else "View Logs",
+                            color = Color(0xFFEF9A9A),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+        }
+
         Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(stringResource(R.string.core_control), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 if (isRunning) {
-                    Button(onClick = onSoftReboot, enabled = !isBusy, modifier = Modifier.fillMaxWidth()) {
-                        Icon(Icons.Rounded.RestartAlt, null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.btn_soft_reboot), maxLines = 1)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = onSoftReboot, enabled = !isBusy, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Rounded.RestartAlt, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(R.string.btn_soft_reboot), maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = onStopCore,
+                            enabled = !isBusy,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFEF9A9A))
+                        ) {
+                            Icon(Icons.Rounded.Stop, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (isZh) "停止" else "Stop", maxLines = 1)
+                        }
                     }
                 } else {
                     Button(onClick = onStartCore, enabled = !isBusy, modifier = Modifier.fillMaxWidth()) {
@@ -1059,6 +1262,19 @@ private fun HomeTab(
                         if (s.z64Injected) stringResource(R.string.val_injected_pid, s.zygote64Pid)
                         else stringResource(R.string.val_not_injected)
                     )
+                    if (s.vfsStats.isNotEmpty() || s.ovlCount > 0) {
+                        val smap = s.vfsStats.split(' ')
+                            .mapNotNull { kv ->
+                                val idx = kv.indexOf('=')
+                                if (idx > 0) kv.substring(0, idx) to kv.substring(idx + 1) else null
+                            }.toMap()
+                        val summary = if (smap.isNotEmpty()) {
+                            "rules=${smap["rules"] ?: "0"} exec=${smap["exec"] ?: "0"} se=${smap["se"] ?: "0"} zw=${smap["zw_hits"] ?: "0"} ovl=${s.ovlCount}"
+                        } else {
+                            "ovl=${s.ovlCount}"
+                        }
+                        InfoRow(if (isZh) "VFS 统计" else "VFS Stats", summary)
+                    }
                 }
             }
         }
@@ -1178,7 +1394,7 @@ private fun ModulesTab(
                             if (m.hasSystem) {
                                 when (vfsMode) {
                                     "overlay" -> BadgePill(stringResource(R.string.badge_sys_ofs), Color(0xFF1E3A5F), Color(0xFF90CAF9))
-                                    "both" -> BadgePill(stringResource(R.string.badge_sys_both), Color(0xFF1B3A2B), Color(0xFFA5D6A7))
+                                    "both" -> BadgePill("V/OFS", Color(0xFF1B3A2B), Color(0xFFA5D6A7))
                                     else -> BadgePill(stringResource(R.string.badge_sys_vfs), Color(0xFF1B3A2B), Color(0xFFA5D6A7))
                                 }
                             }
@@ -1254,25 +1470,21 @@ private fun SettingsTab(
     suOk: Boolean,
     suPath: String,
     coreMode: String,
-    seMode: String,
     vfsMode: String,
-    xpHide: Boolean,
-    vfsLoaded: Boolean,
-    seModeActive: String,
     settingsDirty: Boolean,
     pid1BridgeActive: Boolean,
     autoModScripts: Boolean,
     logsText: String,
     onSoftReboot: () -> Unit,
     onChangeCoreMode: (String) -> Unit,
-    onChangeSeMode: (String) -> Unit,
-    onToggleXpHide: (Boolean) -> Unit,
     onChangeVfsMode: (String) -> Unit,
     onToggleAutoModScripts: (Boolean) -> Unit,
     onChangeSu: () -> Unit,
+    onClearLogs: () -> Unit,
     onRefreshLogs: () -> Unit,
     onCopyLogs: () -> Unit
 ) {
+    val isZh = remember { Locale.getDefault().language == "zh" }
     if (settingsDirty) {
         Card(
             modifier = Modifier.fillMaxWidth(),
@@ -1314,45 +1526,11 @@ private fun SettingsTab(
             }
             HorizontalDivider()
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(stringResource(R.string.settings_se_mode_title), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                val seUnsupported = vfsLoaded && seModeActive == "off"
-                if (seUnsupported) {
-                    Text(
-                        stringResource(R.string.settings_se_unsupported),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-                val blSelected = !seUnsupported && (if (vfsLoaded && !settingsDirty) seModeActive == "bl_fast" else seMode == "bl_fast")
-                val kpSelected = !seUnsupported && (if (vfsLoaded && !settingsDirty) seModeActive == "kprobe" else seMode == "kprobe")
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = blSelected,
-                        onClick = { onChangeSeMode("bl_fast") },
-                        label = { Text("bl_fast") }
-                    )
-                    FilterChip(
-                        selected = kpSelected,
-                        onClick = { onChangeSeMode("kprobe") },
-                        label = { Text("kprobe") }
-                    )
-                }
-            }
-            HorizontalDivider()
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(stringResource(R.string.settings_xp_hide_title), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                    Text(stringResource(R.string.settings_xp_hide_desc), style = MaterialTheme.typography.bodySmall)
-                }
-                Switch(checked = xpHide, onCheckedChange = onToggleXpHide)
-            }
-            HorizontalDivider()
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(stringResource(R.string.settings_vfs_title), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(selected = vfsMode == "vfs", onClick = { onChangeVfsMode("vfs") }, label = { Text(stringResource(R.string.chip_vfs)) })
                     FilterChip(selected = vfsMode == "overlay", onClick = { onChangeVfsMode("overlay") }, label = { Text(stringResource(R.string.chip_ofs)) })
-                    FilterChip(selected = vfsMode == "both", onClick = { onChangeVfsMode("both") }, label = { Text(stringResource(R.string.chip_vfs_ofs)) })
+                    FilterChip(selected = vfsMode == "both", onClick = { onChangeVfsMode("both") }, label = { Text("V/OFS") })
                 }
             }
             HorizontalDivider()
@@ -1379,6 +1557,9 @@ private fun SettingsTab(
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.settings_logs_title), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 Row {
+                    TextButton(onClick = onClearLogs, enabled = suOk) {
+                        Text(if (isZh) "清空" else "Clear")
+                    }
                     TextButton(onClick = onCopyLogs, enabled = logsText.isNotBlank()) { Text(stringResource(R.string.copy)) }
                     TextButton(onClick = onRefreshLogs, enabled = suOk) { Text(stringResource(R.string.btn_refresh_logs)) }
                 }

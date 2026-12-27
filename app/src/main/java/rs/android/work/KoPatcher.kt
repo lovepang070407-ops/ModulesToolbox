@@ -4,28 +4,38 @@ import android.content.Context
 import android.os.Build
 
 object KoPatcher {
-    fun selectKmi(unameR: String, sdkInt: Int = Build.VERSION.SDK_INT): String? {
+    fun selectKmiCandidates(
+        unameR: String,
+        procVersion: String = "",
+        vendorApiLevel: Int = 0,
+        sdkInt: Int = Build.VERSION.SDK_INT
+    ): List<String> {
         val u = unameR.trim().lowercase()
+        val pv = procVersion.trim().lowercase()
+        val hintSdk = if (vendorApiLevel in 26..40) vendorApiLevel else sdkInt
         return when {
             u.startsWith("5.10.") -> when {
-                "android12" in u -> "android12-5.10"
-                "android13" in u -> "android13-5.10"
-                sdkInt >= 33 -> "android13-5.10"
-                else -> "android12-5.10"
+                "android12" in u || "android12" in pv -> listOf("android12-5.10")
+                "android13" in u || "android13" in pv -> listOf("android13-5.10")
+                hintSdk >= 33 -> listOf("android13-5.10", "android12-5.10")
+                else -> listOf("android12-5.10", "android13-5.10")
             }
             u.startsWith("5.15.") -> when {
-                "android13" in u -> "android13-5.15"
-                "android14" in u -> "android14-5.15"
-                sdkInt >= 34 -> "android14-5.15"
-                else -> "android13-5.15"
+                "android13" in u || "android13" in pv -> listOf("android13-5.15")
+                "android14" in u || "android14" in pv -> listOf("android14-5.15")
+                hintSdk >= 34 -> listOf("android14-5.15", "android13-5.15")
+                else -> listOf("android13-5.15", "android14-5.15")
             }
-            u.startsWith("6.1.") -> "android14-6.1"
-            u.startsWith("6.6.") -> "android15-6.6"
-            u.startsWith("6.12.") -> "android16-6.12"
-            u.startsWith("6.18.") -> "android17-6.18"
-            else -> null
+            u.startsWith("6.1.") -> listOf("android14-6.1")
+            u.startsWith("6.6.") -> listOf("android15-6.6")
+            u.startsWith("6.12.") -> listOf("android16-6.12")
+            u.startsWith("6.18.") -> listOf("android17-6.18")
+            else -> emptyList()
         }
     }
+
+    fun selectKmi(unameR: String, sdkInt: Int = Build.VERSION.SDK_INT): String? =
+        selectKmiCandidates(unameR, sdkInt = sdkInt).firstOrNull()
 
     fun loadAndPatchKo(context: Context, kmi: String, fileName: String, targetUnameR: String): ByteArray {
         val raw = context.assets.open("ko/$kmi/$fileName").use { it.readBytes() }

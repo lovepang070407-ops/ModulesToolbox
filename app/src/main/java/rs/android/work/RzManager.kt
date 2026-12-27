@@ -42,6 +42,9 @@ data class RzStatus(
     val coreDomain: String = "",
     val mountActive: String = "none",
     val seModeActive: String = "off",
+    val vfsStats: String = "",
+    val ovlCount: Int = 0,
+    val softRebootFailed: Boolean = false,
     val loadedModules: List<String> = emptyList()
 ) {
     val monitorRunning: Boolean get() = monitorPid.isNotEmpty()
@@ -113,7 +116,11 @@ object RzManager {
     private fun ctlEnvPrefix(context: Context): String =
         "RS_PAYLOAD=${RootShell.shQuote(getPayloadDir(context))} " +
             "RS_SU_STATE=${RootShell.shQuote(getSuStateDir(context))} " +
-            "RS_SELF_UID=${android.os.Process.myUid()} "
+            "RS_SELF_UID=${android.os.Process.myUid()} " +
+            "RS_HIDE_ZW=${if (getHideZw(context)) 1 else 0} " +
+            "RS_HIDE_UIDS=${if (getHideUids(context)) 1 else 0} " +
+            "RS_SPOOF_STAT=${if (getSpoofStat(context)) 1 else 0} " +
+            "RS_SE_MODE=${RootShell.shQuote(getSeMode(context))} "
 
     private fun ctlCmd(context: Context, args: String): String =
         "${ctlEnvPrefix(context)}sh ${RootShell.shQuote("${getPayloadDir(context)}/scripts/rz_ctl.sh")} $args"
@@ -122,6 +129,11 @@ object RzManager {
     private const val KEY_VFS_MODE = "rs_vfs_mode" // "vfs" | "overlay" | "both"
     private const val KEY_SE_MODE = "rs_se_mode"   // "bl_fast" | "kprobe"
     private const val KEY_XP_HIDE = "rs_xp_hide"
+    private const val KEY_HIDE_ZW = "rs_hide_zw"
+    private const val KEY_HIDE_UIDS = "rs_hide_uids"
+    private const val KEY_SPOOF_STAT = "rs_spoof_stat"
+    private const val KEY_VERIFIED_KMI_UNAME = "verified_kmi_uname"
+    private const val KEY_VERIFIED_KMI_VAL = "verified_kmi_val"
     private val MOD_ID_REGEX = Regex("^[A-Za-z0-9._-]+$")
     private val ALLOWED_REBOOT_TARGETS = setOf("", "bootloader", "fastboot", "recovery", "edl")
 
@@ -177,11 +189,17 @@ object RzManager {
 
     fun getSeMode(context: Context): String {
         val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getString(KEY_SE_MODE, "bl_fast")
-        return if (raw == "kprobe") "kprobe" else "bl_fast"
+        return when (raw) {
+            "kprobe", "none", "bl_fast" -> raw
+            else -> "bl_fast"
+        }
     }
 
     fun setSeMode(context: Context, mode: String) {
-        val clean = if (mode == "kprobe") "kprobe" else "bl_fast"
+        val clean = when (mode) {
+            "kprobe", "none" -> mode
+            else -> "bl_fast"
+        }
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putString(KEY_SE_MODE, clean).apply()
     }
 
@@ -190,6 +208,27 @@ object RzManager {
 
     fun setXpHide(context: Context, value: Boolean) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_XP_HIDE, value).apply()
+    }
+
+    fun getHideZw(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getBoolean(KEY_HIDE_ZW, true)
+
+    fun setHideZw(context: Context, value: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_HIDE_ZW, value).apply()
+    }
+
+    fun getHideUids(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getBoolean(KEY_HIDE_UIDS, true)
+
+    fun setHideUids(context: Context, value: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_HIDE_UIDS, value).apply()
+    }
+
+    fun getSpoofStat(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getBoolean(KEY_SPOOF_STAT, false)
+
+    fun setSpoofStat(context: Context, value: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_SPOOF_STAT, value).apply()
     }
 
     fun pushCtlOnly(context: Context): CmdResult {
@@ -202,13 +241,65 @@ object RzManager {
         }
     }
 
-    fun pushMatchedKos(context: Context, onProgress: (String) -> Unit): CmdResult {
-        val unameRes = RootShell.exec("uname -r", 5000L)
-        if (unameRes.code != 0) return unameRes
-        val unameR = unameRes.stdout.trim()
-        val kmi = KoPatcher.selectKmi(unameR, Build.VERSION.SDK_INT)
-            ?: return CmdResult(-1, "", "暂不支持内核 $unameR (仅支持 GKI 5.10~6.18)")
+    private data class KernelKmiSpec(
+        val unameR: String,
+        val candidates: List<String>
+    )
 
+    private fun saveVerifiedKmi(context: Context, unameR: String, kmi: String) {
+        if (unameR.isBlank() || kmi.isBlank()) return
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_VERIFIED_KMI_UNAME, unameR)
+            .putString(KEY_VERIFIED_KMI_VAL, kmi)
+            .apply()
+    }
+
+    private fun resolveKernelSpec(context: Context): Pair<KernelKmiSpec?, CmdResult?> {
+        val probe = RootShell.exec(
+            "uname -r 2>/dev/null; echo '__RS_SEP__'; " +
+                "cat /proc/version 2>/dev/null; echo '__RS_SEP__'; " +
+                "getprop ro.vendor.build.version.sdk 2>/dev/null; " +
+                "getprop ro.board.api_level 2>/dev/null; " +
+                "getprop ro.product.first_api_level 2>/dev/null",
+            5000L
+        )
+        if (probe.code != 0) return null to probe
+        val parts = probe.stdout.split("__RS_SEP__")
+        val unameR = parts.getOrNull(0)?.trim() ?: ""
+        val pv = parts.getOrNull(1)?.trim()?.replace('\n', ' ') ?: ""
+        val vapi = (parts.getOrNull(2) ?: "")
+            .lines()
+            .mapNotNull { it.trim().toIntOrNull() }
+            .firstOrNull { it in 26..40 } ?: 0
+        if (unameR.isEmpty()) return null to CmdResult(-1, "", "无法读取 uname -r")
+        val base = KoPatcher.selectKmiCandidates(unameR, pv, vapi, Build.VERSION.SDK_INT)
+        if (base.isEmpty()) {
+            return null to CmdResult(-1, "", "暂不支持内核 $unameR (仅支持 GKI 5.10~6.18)")
+        }
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val cachedUname = prefs.getString(KEY_VERIFIED_KMI_UNAME, "") ?: ""
+        val cachedKmi = prefs.getString(KEY_VERIFIED_KMI_VAL, "") ?: ""
+        val ordered = if (cachedUname == unameR && cachedKmi in base && base.first() != cachedKmi) {
+            listOf(cachedKmi) + base.filter { it != cachedKmi }
+        } else {
+            base
+        }
+        return KernelKmiSpec(unameR, ordered) to null
+    }
+
+    private fun isKoInsmodFailure(res: CmdResult): Boolean {
+        if (res.code == 0) return false
+        val txt = res.stdout + "\n" + res.stderr
+        return "insmod" in txt || "Invalid module format" in txt || "Exec format error" in txt
+    }
+
+    private fun pushKoFilesForKmi(
+        context: Context,
+        unameR: String,
+        kmi: String,
+        onProgress: (String) -> Unit
+    ): CmdResult {
         onProgress("已匹配内核 $kmi，对齐 vermagic ...")
         for (koName in listOf("rz_sepolicy.ko", "rs_vfs.ko")) {
             val patched = try {
@@ -222,8 +313,23 @@ object RzManager {
         return CmdResult(0, kmi, "")
     }
 
-    fun pushFullPayload(context: Context, onProgress: (String) -> Unit): CmdResult {
-        val koRes = pushMatchedKos(context, onProgress)
+    fun pushMatchedKos(context: Context, onProgress: (String) -> Unit): CmdResult {
+        val (spec, err) = resolveKernelSpec(context)
+        if (spec == null) return err ?: CmdResult(-1, "", "内核识别失败")
+        return pushKoFilesForKmi(context, spec.unameR, spec.candidates.first(), onProgress)
+    }
+
+    private fun pushFullPayloadInternal(
+        context: Context,
+        kmiOverride: String? = null,
+        unameOverride: String? = null,
+        onProgress: (String) -> Unit
+    ): CmdResult {
+        val koRes = if (kmiOverride != null && unameOverride != null) {
+            pushKoFilesForKmi(context, unameOverride, kmiOverride, onProgress)
+        } else {
+            pushMatchedKos(context, onProgress)
+        }
         if (koRes.code != 0) return koRes
 
         val files = listOf(
@@ -252,6 +358,9 @@ object RzManager {
         }
         return CmdResult(0, "OK", "")
     }
+
+    fun pushFullPayload(context: Context, onProgress: (String) -> Unit): CmdResult =
+        pushFullPayloadInternal(context, onProgress = onProgress)
 
     fun fetchStatus(context: Context): Pair<RzStatus?, String> {
         val p = pushCtlOnly(context)
@@ -289,35 +398,88 @@ object RzManager {
             coreDomain = map["CORE_DOMAIN"] ?: "",
             mountActive = map["MOUNT_ACTIVE"] ?: "none",
             seModeActive = map["SE_MODE_ACTIVE"] ?: "off",
+            vfsStats = map["VFS_STATS"] ?: "",
+            ovlCount = map["OVL_COUNT"]?.toIntOrNull() ?: 0,
+            softRebootFailed = map["SOFT_REBOOT_FAILED"] == "1",
             loadedModules = loadedList
         ) to ""
     }
 
+    private fun execWithKmiFallback(
+        context: Context,
+        spec: KernelKmiSpec,
+        firstTry: CmdResult,
+        onRetryPush: (String) -> CmdResult,
+        runner: () -> CmdResult
+    ): CmdResult {
+        if (firstTry.code == 0) {
+            saveVerifiedKmi(context, spec.unameR, spec.candidates.first())
+            return firstTry
+        }
+        if (spec.candidates.size <= 1 || !isKoInsmodFailure(firstTry)) {
+            return firstTry
+        }
+        var last = firstTry
+        for (altKmi in spec.candidates.drop(1)) {
+            val repush = onRetryPush(altKmi)
+            if (repush.code != 0) return repush
+            last = runner()
+            if (last.code == 0) {
+                saveVerifiedKmi(context, spec.unameR, altKmi)
+                return last
+            }
+            if (!isKoInsmodFailure(last)) return last
+        }
+        return last
+    }
+
     fun startCore(context: Context, onProgress: (String) -> Unit): CmdResult {
-        val push = pushFullPayload(context, onProgress)
+        val (spec, err) = resolveKernelSpec(context)
+        if (spec == null) return err ?: CmdResult(-1, "", "内核识别失败")
+        val push = pushFullPayloadInternal(context, spec.candidates.first(), spec.unameR, onProgress)
         if (push.code != 0) return push
         val mode = getCoreMode(context)
         val vfs = getVfsMode(context)
         val seMode = getSeMode(context)
         val xpHide = if (getXpHide(context)) "1" else "0"
-        onProgress("正在应用策略补丁并启动 NyaZygisk ($mode) ...")
-        return RootShell.exec(
-            ctlCmd(context, "start $mode $vfs $seMode $xpHide"),
-            45000L
+        val runStart = {
+            onProgress("正在应用策略补丁并启动 NyaZygisk ($mode) ...")
+            RootShell.exec(ctlCmd(context, "start $mode $vfs $seMode $xpHide"), 45000L)
+        }
+        return execWithKmiFallback(
+            context = context,
+            spec = spec,
+            firstTry = runStart(),
+            onRetryPush = { alt ->
+                onProgress("首个 KMI 加载失败，尝试回退 $alt ...")
+                pushKoFilesForKmi(context, spec.unameR, alt, onProgress)
+            },
+            runner = runStart
         )
     }
 
     fun softReboot(context: Context): CmdResult {
-        val push = pushFullPayload(context) {}
+        val (spec, err) = resolveKernelSpec(context)
+        if (spec == null) return err ?: CmdResult(-1, "", "内核识别失败")
+        val push = pushFullPayloadInternal(context, spec.candidates.first(), spec.unameR) {}
         if (push.code != 0) return push
         val autoScripts = if (getAutoModScripts(context)) "1" else "0"
         val mode = getCoreMode(context)
         val vfs = getVfsMode(context)
         val seMode = getSeMode(context)
         val xpHide = if (getXpHide(context)) "1" else "0"
-        return RootShell.exec(
-            ctlCmd(context, "soft_reboot $autoScripts $mode $vfs $seMode $xpHide"),
-            30000L
+        val runSoft = {
+            RootShell.exec(
+                ctlCmd(context, "soft_reboot $autoScripts $mode $vfs $seMode $xpHide"),
+                35000L
+            )
+        }
+        return execWithKmiFallback(
+            context = context,
+            spec = spec,
+            firstTry = runSoft(),
+            onRetryPush = { alt -> pushKoFilesForKmi(context, spec.unameR, alt) {} },
+            runner = runSoft
         )
     }
 
@@ -640,18 +802,41 @@ object RzManager {
 
     fun setSuAllowedUids(context: Context, uids: Set<Int>): CmdResult {
         val clean = uids.filter { it > 0 }.sorted()
-        if (clean.isNotEmpty()) {
-            val push = pushSuAssets(context)
-            if (push.code != 0) return push
-        } else {
-            val p = pushCtlOnly(context)
-            if (p.code != 0) return p
-        }
         val csv = clean.joinToString(",")
         val seMode = getSeMode(context)
-        return RootShell.exec(
-            ctlCmd(context, "su_set_uids ${RootShell.shQuote(csv)} $seMode"),
-            25000L
+        val runSet = {
+            RootShell.exec(
+                ctlCmd(context, "su_set_uids ${RootShell.shQuote(csv)} $seMode"),
+                25000L
+            )
+        }
+        if (clean.isEmpty()) {
+            val p = pushCtlOnly(context)
+            if (p.code != 0) return p
+            return runSet()
+        }
+        val (spec, err) = resolveKernelSpec(context)
+        if (spec == null) return err ?: CmdResult(-1, "", "内核识别失败")
+        val p = pushCtlOnly(context)
+        if (p.code != 0) return p
+        val ko = pushKoFilesForKmi(context, spec.unameR, spec.candidates.first()) {}
+        if (ko.code != 0) return ko
+        for (bin in listOf("bin/rs_su", "bin/rs_sud")) {
+            val res = try {
+                context.assets.open(bin).use {
+                    RootShell.pushStream(it, "${getPayloadDir(context)}/$bin", "0755")
+                }
+            } catch (e: Exception) {
+                return CmdResult(-1, "", "APK 缺少内置资源: $bin (${e.message})")
+            }
+            if (res.code != 0) return res
+        }
+        return execWithKmiFallback(
+            context = context,
+            spec = spec,
+            firstTry = runSet(),
+            onRetryPush = { alt -> pushKoFilesForKmi(context, spec.unameR, alt) {} },
+            runner = runSet
         )
     }
 
@@ -680,6 +865,30 @@ object RzManager {
                 .sortedWith(compareByDescending<SuAppItem> { it.allowed }.thenBy { it.label.lowercase() })
                 .toList()
         }.getOrDefault(emptyList())
+    }
+
+    fun stopCore(context: Context): CmdResult {
+        val p = pushCtlOnly(context)
+        if (p.code != 0) return p
+        return RootShell.exec(ctlCmd(context, "stop"), 30000L)
+    }
+
+    fun applyExtraFlags(context: Context, hideZw: Boolean, hideUids: Boolean, spoofStat: Boolean): CmdResult {
+        setHideZw(context, hideZw)
+        setHideUids(context, hideUids)
+        setSpoofStat(context, spoofStat)
+        val p = pushCtlOnly(context)
+        if (p.code != 0) return p
+        return RootShell.exec(
+            ctlCmd(context, "sync_extra_flags ${if (hideZw) 1 else 0} ${if (hideUids) 1 else 0} ${if (spoofStat) 1 else 0}"),
+            15000L
+        )
+    }
+
+    fun clearLogs(context: Context): CmdResult {
+        val p = pushCtlOnly(context)
+        if (p.code != 0) return p
+        return RootShell.exec(ctlCmd(context, "clear_logs"), 10000L)
     }
 
     fun fetchLogs(context: Context): String {
