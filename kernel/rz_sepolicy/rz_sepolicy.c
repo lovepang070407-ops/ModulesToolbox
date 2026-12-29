@@ -613,6 +613,51 @@ return -EFAULT;
 return 1;
 }
 
+static u32 rz_effective_av_mask(struct policydb *db, u16 src_val, u16 tgt_val,
+u16 cls_val, u16 specified)
+{
+struct ebitmap *smap, *tmap;
+struct ebitmap_node *sn, *tn;
+unsigned int si, ti;
+u32 acc = (specified == AVTAB_AUDITDENY) ? ~0U : 0U;
+
+if (src_val == 0 || src_val > db->p_types.nprim ||
+    tgt_val == 0 || tgt_val > db->p_types.nprim ||
+    cls_val == 0 || cls_val > db->p_classes.nprim)
+return acc;
+
+smap = &db->type_attr_map_array[src_val - 1];
+tmap = &db->type_attr_map_array[tgt_val - 1];
+
+for (sn = smap->node; sn; sn = sn->next) {
+for (si = 0; si < EBITMAP_SIZE; si++) {
+if (!ebitmap_node_get_bit(sn, sn->startbit + si))
+continue;
+for (tn = tmap->node; tn; tn = tn->next) {
+for (ti = 0; ti < EBITMAP_SIZE; ti++) {
+struct avtab_key k;
+struct avtab_node *n;
+
+if (!ebitmap_node_get_bit(tn, tn->startbit + ti))
+continue;
+k.source_type = (u16)(sn->startbit + si + 1);
+k.target_type = (u16)(tn->startbit + ti + 1);
+k.target_class = cls_val;
+k.specified = specified;
+n = rz_call_avtab_search_node(&db->te_avtab, &k);
+if (!n)
+continue;
+if (specified == AVTAB_AUDITDENY)
+acc &= READ_ONCE(n->datum.u.data);
+else
+acc |= READ_ONCE(n->datum.u.data);
+}
+}
+}
+}
+return acc;
+}
+
 static int rz_add_av_rule(struct policydb *db, const char *src,
   const char *tgt, const char *cls, const char *perm,
   u16 specified, bool clear_bit)
@@ -661,24 +706,37 @@ key.target_type = (u16)tt->value;
 key.target_class = (u16)cd->value;
 key.specified = specified;
 
-node = rz_call_avtab_search_node(&db->te_avtab, &key);
-if (node) {
-u32 cur_val = READ_ONCE(node->datum.u.data);
-u32 nxt_val = clear_bit ? (cur_val & ~bit) : (cur_val | bit);
-u32 delta = clear_bit ? (cur_val & bit) : (~cur_val & bit);
+{
+	bool both_concrete = (!st->attribute && !tt->attribute);
+	u32 real_delta = bit;
 
-WRITE_ONCE(node->datum.u.data, nxt_val);
-if (delta)
-rz_record_delta(&key, delta);
-return 1;
+	if (both_concrete) {
+		u32 eff = rz_effective_av_mask(db, key.source_type, key.target_type,
+						       key.target_class, key.specified);
+		real_delta = clear_bit ? (eff & bit) : (~eff & bit);
+		if (!real_delta)
+			return 0;
+	}
+
+	node = rz_call_avtab_search_node(&db->te_avtab, &key);
+	if (node) {
+		u32 cur_val = READ_ONCE(node->datum.u.data);
+		u32 nxt_val = clear_bit ? (cur_val & ~bit) : (cur_val | bit);
+		if (!both_concrete)
+			real_delta = clear_bit ? (cur_val & bit) : (~cur_val & bit);
+		WRITE_ONCE(node->datum.u.data, nxt_val);
+		if (real_delta)
+			rz_record_delta(&key, real_delta);
+		return 1;
+	}
+
+	ret = rz_avtab_insert_ordered(db, &key, clear_bit ? ~bit : bit);
+	if (ret == -EFAULT)
+		pr_err("rz_sepolicy: SELF-CHECK FAILED for %s -> %s:%s\n", src, tgt, cls);
+	else if (ret > 0 && real_delta)
+		rz_record_delta(&key, real_delta);
+	return ret;
 }
-
-ret = rz_avtab_insert_ordered(db, &key, clear_bit ? ~bit : bit);
-if (ret == -EFAULT)
-pr_err("rz_sepolicy: SELF-CHECK FAILED for %s -> %s:%s\n", src, tgt, cls);
-else if (ret > 0)
-rz_record_delta(&key, bit);
-return ret;
 }
 
 static int rz_add_allow_one(struct policydb *db, const char *src,

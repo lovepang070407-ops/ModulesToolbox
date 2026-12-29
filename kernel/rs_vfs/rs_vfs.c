@@ -15,6 +15,9 @@
 #include <linux/vmalloc.h>
 #include <linux/mm.h>
 #include <asm/unistd.h>
+#ifndef __NR_faccessat2
+#define __NR_faccessat2 439
+#endif
 #include <linux/string.h>
 #include <linux/err.h>
 #include <linux/ptrace.h>
@@ -411,10 +414,13 @@ static bool bl_hook_active;
 static bool spa_hook_active;
 static bool xattr_hook_active;
 static bool sct_fa_active;
+static bool sct_fa2_active;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 typedef long (*rs_syscall_fn)(const struct pt_regs *);
 static rs_syscall_fn *g_sct_fa_slot;
 static rs_syscall_fn orig_sys_fa;
+static rs_syscall_fn *g_sct_fa2_slot;
+static rs_syscall_fn orig_sys_fa2;
 #endif
 
 static inline u32 rs_fnv1a_bounded(const char *s, size_t max_len, size_t *len_out)
@@ -1058,12 +1064,77 @@ return true;
 return false;
 }
 
+static bool rs_has_dotdot_seg(const char *s, size_t len)
+{
+size_t i = 0;
+
+while (i < len) {
+size_t seg_s, sl;
+
+while (i < len && s[i] == '/')
+i++;
+if (i >= len)
+break;
+seg_s = i;
+while (i < len && s[i] != '/')
+i++;
+sl = i - seg_s;
+if (sl == 2 && s[seg_s] == '.' && s[seg_s + 1] == '.')
+return true;
+}
+return false;
+}
+
+static size_t rs_find_android_scoped_end(const char *s, size_t len)
+{
+size_t i = 0;
+
+while (i < len) {
+size_t seg_s, sl;
+
+while (i < len && s[i] == '/')
+i++;
+if (i >= len)
+break;
+seg_s = i;
+while (i < len && s[i] != '/')
+i++;
+sl = i - seg_s;
+if (sl == 1 && s[seg_s] == '.')
+continue;
+if (sl == 7 && memcmp(s + seg_s, "android", 7) == 0) {
+size_t j = i;
+
+while (j < len) {
+size_t ns, ne, nsl;
+
+while (j < len && s[j] == '/')
+j++;
+if (j >= len)
+break;
+ns = j;
+while (j < len && s[j] != '/')
+j++;
+ne = j;
+nsl = ne - ns;
+if (nsl == 1 && s[ns] == '.')
+continue;
+if ((nsl == 4 && memcmp(s + ns, "data", 4) == 0) ||
+    (nsl == 3 && memcmp(s + ns, "obb", 3) == 0))
+return ne;
+break;
+}
+}
+}
+return 0;
+}
+
 static noinline bool rs_try_zw_block(int dfd, struct filename *fn)
 {
 const char *name;
 u32 uid;
-size_t nlen, i, tlen = 0, clen = 0;
-bool has_hi = false, saw_zw = false, match = false;
+size_t nlen, i, tlen = 0, clen = 0, first_zw_tmp = RS_VFS_MAX_PATH;
+bool has_hi = false, saw_zw = false, match = false, has_dd = false;
 char tmp[RS_VFS_MAX_PATH];
 char clean[RS_VFS_MAX_PATH];
 
@@ -1097,6 +1168,8 @@ size_t skip = rs_zw_skip_len((const u8 *)name + i, nlen - i);
 unsigned char ch;
 
 if (skip > 0) {
+if (!saw_zw)
+first_zw_tmp = tlen;
 saw_zw = true;
 i += skip;
 continue;
@@ -1109,23 +1182,42 @@ tmp[tlen++] = (char)ch;
 if (!saw_zw)
 return false;
 tmp[tlen] = '\0';
+has_dd = rs_has_dotdot_seg(tmp, tlen);
 
 if (tmp[0] == '/') {
 clen = rs_normalize_abs_path(tmp, clean, sizeof(clean));
-if (clen > 0)
-match = rs_check_zw_abs_clean(clean, clen);
+if (clen > 0 && rs_check_zw_abs_clean(clean, clen)) {
+if (has_dd) {
+match = true;
+} else {
+size_t scoped_end = rs_find_android_scoped_end(tmp, tlen);
+
+if (scoped_end > 0 && first_zw_tmp <= scoped_end)
+match = true;
+}
+}
 } else {
 const char *p = tmp;
+size_t off = 0;
 
-while (p[0] == '.' && p[1] == '/')
+while (off + 1 < tlen && p[0] == '.' && p[1] == '/') {
 p += 2;
-if (rs_is_android_scoped_seg(p, strlen(p)))
-match = true;
-else if (strncmp(p, "android/", 8) == 0 &&
- rs_is_android_scoped_seg(p + 8, strlen(p + 8)))
-match = true;
+off += 2;
+}
+if (rs_is_android_scoped_seg(p, tlen - off)) {
+size_t end_seg = (p[0] == 'd') ? (off + 4) : (off + 3);
 
-if (!match) {
+if (has_dd || first_zw_tmp <= end_seg)
+match = true;
+} else if (strncmp(p, "android/", 8) == 0 &&
+   rs_is_android_scoped_seg(p + 8, tlen - off - 8)) {
+size_t end_seg = (p[8] == 'd') ? (off + 12) : (off + 11);
+
+if (has_dd || first_zw_tmp <= end_seg)
+match = true;
+}
+
+if (!match && has_dd) {
 clen = rs_resolve_fn_norm(dfd, tmp, clean, sizeof(clean));
 if (clen > 0) {
 for (i = 0; i < clen; i++) {
@@ -2170,8 +2262,44 @@ atomic_long_dec(&rs_inflight);
 return rv;
 }
 
-static __maybe_unused rs_syscall_fn rs_cfi_sys_tbl[1] = {
+static __maybe_unused noinline long rs_hook_sys_faccessat2(const struct pt_regs *regs)
+{
+long rv;
+
+atomic_long_inc(&rs_inflight);
+rv = orig_sys_fa2(regs);
+if (rv == -ENOENT && in_task() && current->mm && regs) {
+u32 uid = from_kuid(&init_user_ns, current_uid());
+const struct rs_root_cfg *rcfg;
+const struct rs_su_cfg *cfg;
+bool is_root = (uid == 0);
+bool check = false;
+
+if (is_root) {
+rcfg = rcu_dereference_raw(g_root_cfg);
+check = (rcfg && (rcfg->su_len > 0 || rcfg->rp_len > 0));
+} else {
+cfg = rcu_dereference_raw(g_su_cfg);
+check = rs_uid_in_su_cfg(cfg);
+}
+if (check) {
+int dfd = (int)regs->regs[0];
+const char __user *upath = (const char __user *)regs->regs[1];
+int mode = (int)regs->regs[2];
+
+if (rs_match_faccessat_target(dfd, upath, is_root)) {
+rv = (mode & 2) ? -EACCES : 0;
+atomic_inc(&hit_su);
+}
+}
+}
+atomic_long_dec(&rs_inflight);
+return rv;
+}
+
+static __maybe_unused rs_syscall_fn rs_cfi_sys_tbl[2] = {
 rs_hook_sys_faccessat,
+rs_hook_sys_faccessat2,
 };
 
 static bool rs_sct_write_slot(rs_syscall_fn *slot, rs_syscall_fn expected, rs_syscall_fn next_fn)
@@ -2254,6 +2382,33 @@ g_sct_fa_slot = &sct[__NR_faccessat];
 sct_fa_active = true;
 pr_info("rs_vfs: sct_fa active! slot=%px orig=%px hook=%px\n",
 g_sct_fa_slot, orig_sys_fa, rs_hook_sys_faccessat);
+
+orig_sys_fa2 = (rs_syscall_fn)rs_call_kln("__arm64_sys_faccessat2");
+if (orig_sys_fa2) {
+rs_syscall_fn cur2 = NULL;
+
+if (copy_from_kernel_nofault(&cur2, &sct[__NR_faccessat2], sizeof(cur2)) == 0 &&
+    cur2 == orig_sys_fa2) {
+bool cfi_ok = true;
+#ifdef CONFIG_CFI_CLANG
+u32 k_cfi2 = 0, m_cfi2 = 0;
+
+if (copy_from_kernel_nofault(&k_cfi2, (const char *)orig_sys_fa2 - 4, 4) != 0)
+cfi_ok = false;
+else {
+m_cfi2 = *(const u32 *)((const char *)READ_ONCE(rs_cfi_sys_tbl[1]) - 4);
+if (k_cfi2 != m_cfi2)
+cfi_ok = false;
+}
+#endif
+if (cfi_ok && rs_sct_write_slot(&sct[__NR_faccessat2], orig_sys_fa2, rs_hook_sys_faccessat2)) {
+g_sct_fa2_slot = &sct[__NR_faccessat2];
+sct_fa2_active = true;
+pr_info("rs_vfs: sct_fa2 active! slot=%px orig=%px hook=%px\n",
+g_sct_fa2_slot, orig_sys_fa2, rs_hook_sys_faccessat2);
+}
+}
+}
 return true;
 }
 #else
@@ -2857,22 +3012,37 @@ unregister_kretprobe(&rp_ioprio);
 ioprio_registered = false;
 }
 
-if (su_on && allow_sct && !sct_fa_active) {
-if (fa_registered) {
-unregister_kretprobe(&rp_fa);
-fa_registered = false;
-}
-rs_try_install_sct_fa_hook();
-} else if (!su_on && sct_fa_active) {
+	if (su_on && allow_sct && !sct_fa_active) {
+		if (fa_registered) {
+			unregister_kretprobe(&rp_fa);
+			fa_registered = false;
+		}
+		rs_try_install_sct_fa_hook();
+		if (sct_fa2_active && fa2_registered) {
+			unregister_kretprobe(&rp_fa2);
+			fa2_registered = false;
+		}
+	} else if (!su_on && (sct_fa_active || sct_fa2_active)) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-if (g_sct_fa_slot && orig_sys_fa) {
-rs_sct_write_slot(g_sct_fa_slot, rs_hook_sys_faccessat, orig_sys_fa);
-synchronize_rcu();
-g_sct_fa_slot = NULL;
-}
+		if (sct_fa2_active && g_sct_fa2_slot && orig_sys_fa2) {
+			rs_sct_write_slot(g_sct_fa2_slot, rs_hook_sys_faccessat2, orig_sys_fa2);
+			g_sct_fa2_slot = NULL;
+		}
+		if (sct_fa2_active && g_sct_fa2_slot && orig_sys_fa2) {
+			rs_sct_write_slot(g_sct_fa2_slot, rs_hook_sys_faccessat2, orig_sys_fa2);
+			sct_fa2_active = false;
+			g_sct_fa2_slot = NULL;
+		}
+		if (sct_fa_active && g_sct_fa_slot && orig_sys_fa) {
+			rs_sct_write_slot(g_sct_fa_slot, rs_hook_sys_faccessat, orig_sys_fa);
+			sct_fa_active = false;
+			g_sct_fa_slot = NULL;
+		}
+		synchronize_rcu();
 #endif
-sct_fa_active = false;
-}
+		sct_fa_active = false;
+		sct_fa2_active = false;
+	}
 
 if (su_on && !getname_registered) {
 memset(&rp_getname, 0, sizeof(rp_getname));
@@ -2905,7 +3075,7 @@ unregister_kretprobe(&rp_fa);
 fa_registered = false;
 }
 
-if (su_on && !fa2_registered) {
+if (!sct_fa2_active && su_on && !fa2_registered) {
 memset(&rp_fa2, 0, sizeof(rp_fa2));
 rp_fa2.kp.symbol_name = "__arm64_sys_faccessat2";
 rp_fa2.entry_handler = rp_fa_entry;
@@ -3381,8 +3551,8 @@ for_each_possible_cpu(cpu)
 se_total += READ_ONCE(per_cpu(pcpu_hit_se, cpu));
 
 return scnprintf(buffer, PAGE_SIZE,
-"mode=%s xattr=%d fa_sct=%d rules=%d open_rules=%d rm_dirs=%d se_types=%d swa_rules=%d zw=%d kstat_rules=%d spoof=%d open=%d lookup=%d exec=%d su=%d se=%lu swa=%d huid=%d zw_hits=%d kstat=%d mnt=%d\n",
-mode, xattr_hook_active ? 1 : 0, sct_fa_active ? 1 : 0, g_rule_count, g_open_rule_count,
+"mode=%s xattr=%d fa_sct=%d fa2_sct=%d rules=%d open_rules=%d rm_dirs=%d se_types=%d swa_rules=%d zw=%d kstat_rules=%d spoof=%d open=%d lookup=%d exec=%d su=%d se=%lu swa=%d huid=%d zw_hits=%d kstat=%d mnt=%d\n",
+mode, xattr_hook_active ? 1 : 0, sct_fa_active ? 1 : 0, sct_fa2_active ? 1 : 0, g_rule_count, g_open_rule_count,
 g_rm_dir_count, g_hide_count, g_swa_count, READ_ONCE(hide_zw) ? 1 : 0,
 g_kstat_count, READ_ONCE(spoof_stat) ? 1 : 0,
 atomic_read(&hit_open), atomic_read(&hit_lookup),
@@ -4104,7 +4274,7 @@ kfree(old_hu);
 kfree(old_rt);
 }
 
-if (bl_hook_active || spa_hook_active || xattr_hook_active || sct_fa_active) {
+if (bl_hook_active || spa_hook_active || xattr_hook_active || sct_fa_active || sct_fa2_active) {
 struct rs_bl_patch_arg arg = {
 .addr1 = bl_hook_active ? g_blr_addr : NULL,
 .insn1 = g_orig_blr_insn,
@@ -4132,9 +4302,12 @@ bl_hook_active = false;
 spa_hook_active = false;
 xattr_hook_active = false;
 sct_fa_active = false;
+sct_fa2_active = false;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 g_sct_fa_slot = NULL;
 orig_sys_fa = NULL;
+g_sct_fa2_slot = NULL;
+orig_sys_fa2 = NULL;
 #endif
 synchronize_rcu();
 msleep(20);
@@ -4290,6 +4463,7 @@ bl_hook_active = false;
 spa_hook_active = false;
 xattr_hook_active = false;
 sct_fa_active = false;
+sct_fa2_active = false;
 g_swa_ids_ready = false;
 
 (void)rs_resolve_fs_syms();
@@ -4385,7 +4559,7 @@ swa_ret);
 
 if (!open_registered && !lookup_registered && !exec_registered &&
     !getname_registered && !fa_registered && !fa2_registered &&
-    !sct_fa_active && !getprio_registered && !setprio_registered &&
+    !sct_fa_active && !sct_fa2_active && !getprio_registered && !setprio_registered &&
     !ioprio_registered && !fstatat_registered && !fstat_registered &&
     !statx_registered && !readlink_registered && !vfs_statfs_registered &&
     !mountinfo_registered && !vfsmnt_registered && !vfsstat_registered &&
