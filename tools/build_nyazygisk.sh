@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 自动下载、打补丁、编译 Standalone 版 NyaZygisk (仅 arm64-v8a)
+# 自动下载、打补丁、编译 Standalone 版 NyaZygisk (arm64-v8a + armeabi-v7a)
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -42,39 +42,46 @@ case "$VER_BASE" in ""|*'$'*) VER_BASE="$(git -C "$WORK" describe --tags --abbre
 VER="${VER_BASE}-standalone"
 echo "Using upstream NyaZygisk version: $VER (code=${VER_CODE:-keep})"
 
-ABI="arm64-v8a"
-TRIPLE="aarch64-linux-android"
-rustup target add "$TRIPLE"
-(
-  cd "$WORK/zygiskd"
-  ANDROID_NDK_HOME="$NDK" MIN_APATCH_VERSION=10762 MIN_KSU_VERSION=10940 MAX_KSU_VERSION=50000 MIN_MAGISK_VERSION=26402 \
-  ZKSU_VERSION="$VER" WORK_DIRECTORY="$WORK_DIR" \
-  cargo ndk -t "$ABI" --platform 25 build --release --target-dir "$WORK/zygiskd/build_$ABI"
-)
-
 COMMON_FLAGS="-Wall -Wextra -fno-rtti -fno-exceptions -fno-stack-protector -fomit-frame-pointer -Oz -flto -fvisibility=hidden -fno-unwind-tables -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections"
 LD_FLAGS="-Oz -flto -Wl,--exclude-libs,ALL -Wl,--gc-sections -Wl,--icf=safe -Wl,--strip-all -Wl,--pack-dyn-relocs=android"
-BDIR="$WORK/loader/build_$ABI"
-cmake -S "$WORK/loader/src" -B "$BDIR" -G Ninja \
-  -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
-  -DANDROID_ABI="$ABI" -DANDROID_PLATFORM=android-25 -DCMAKE_BUILD_TYPE=Release \
-  -DZKSU_VERSION="$VER" -DCMAKE_C_FLAGS="-std=c18 $COMMON_FLAGS" -DCMAKE_CXX_FLAGS="$COMMON_FLAGS -fvisibility-inlines-hidden" \
-  -DCMAKE_SHARED_LINKER_FLAGS="$LD_FLAGS" -DCMAKE_EXE_LINKER_FLAGS="$LD_FLAGS"
-cmake --build "$BDIR" --target zygisk libzygisk_ptrace.so sys_bridge -j"$(nproc)"
 
-# 3. 同步回工程 assets (清理 32 位遗留)
+for spec in "arm64-v8a|aarch64-linux-android|zygisk libzygisk_ptrace.so sys_bridge" "armeabi-v7a|armv7-linux-androideabi|zygisk libzygisk_ptrace.so"; do
+  IFS='|' read -r ABI TRIPLE TARGETS <<< "$spec"
+  echo ">>> 构建 NyaZygisk $ABI ($TRIPLE) ..."
+  rustup target add "$TRIPLE"
+  (
+    cd "$WORK/zygiskd"
+    ANDROID_NDK_HOME="$NDK" MIN_APATCH_VERSION=10762 MIN_KSU_VERSION=10940 MAX_KSU_VERSION=50000 MIN_MAGISK_VERSION=26402 \
+    ZKSU_VERSION="$VER" WORK_DIRECTORY="$WORK_DIR" \
+    cargo ndk -t "$ABI" --platform 25 build --release --target-dir "$WORK/zygiskd/build_$ABI"
+  )
+  BDIR="$WORK/loader/build_$ABI"
+  cmake -S "$WORK/loader/src" -B "$BDIR" -G Ninja \
+    -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI="$ABI" -DANDROID_PLATFORM=android-25 -DCMAKE_BUILD_TYPE=Release \
+    -DZKSU_VERSION="$VER" -DCMAKE_C_FLAGS="-std=c18 $COMMON_FLAGS" -DCMAKE_CXX_FLAGS="$COMMON_FLAGS -fvisibility-inlines-hidden" \
+    -DCMAKE_SHARED_LINKER_FLAGS="$LD_FLAGS" -DCMAKE_EXE_LINKER_FLAGS="$LD_FLAGS"
+  cmake --build "$BDIR" --target $TARGETS -j"$(nproc)"
+done
+
+# 3. 同步回工程 assets (arm64-v8a + armeabi-v7a)
 DEST_NYA="$ROOT_DIR/app/src/main/assets/nyazygisk"
-rm -rf "$DEST_NYA/lib" "$DEST_NYA/bin/zygiskd32" "$DEST_NYA/bin/zygisk-ptrace32"
-mkdir -p "$DEST_NYA/bin" "$DEST_NYA/lib64"
+rm -rf "$DEST_NYA/lib" "$DEST_NYA/lib64" "$DEST_NYA/bin"
+mkdir -p "$DEST_NYA/bin" "$DEST_NYA/lib" "$DEST_NYA/lib64"
 cp -f "$WORK/zygiskd/build_arm64-v8a/aarch64-linux-android/release/zygiskd" "$DEST_NYA/bin/zygiskd64"
 cp -f "$WORK/loader/build_arm64-v8a/libzygisk_ptrace.so" "$DEST_NYA/bin/zygisk-ptrace64"
 cp -f "$WORK/loader/build_arm64-v8a/libzygisk.so" "$DEST_NYA/lib64/libzygisk.so"
 cp -f "$WORK/loader/build_arm64-v8a/libsys_bridge.so" "$DEST_NYA/lib64/libsys_bridge.so"
+cp -f "$WORK/zygiskd/build_armeabi-v7a/armv7-linux-androideabi/release/zygiskd" "$DEST_NYA/bin/zygiskd32"
+cp -f "$WORK/loader/build_armeabi-v7a/libzygisk_ptrace.so" "$DEST_NYA/bin/zygisk-ptrace32"
+cp -f "$WORK/loader/build_armeabi-v7a/libzygisk.so" "$DEST_NYA/lib/libzygisk.so"
 if [ -f "$DEST_NYA/module.prop" ]; then
   sed -i "s/^version=.*/version=${VER}/" "$DEST_NYA/module.prop"
   [ -n "${VER_CODE:-}" ] && sed -i "s/^versionCode=.*/versionCode=${VER_CODE}/" "$DEST_NYA/module.prop"
 fi
 
-"$STRIP" --strip-all -R .comment "$DEST_NYA/bin/zygiskd64"
+"$STRIP" --strip-all -R .comment "$DEST_NYA/bin/zygiskd64" "$DEST_NYA/bin/zygiskd32"
+chmod 0755 "$DEST_NYA/bin/"*
+chmod 0644 "$DEST_NYA/lib/"*.so "$DEST_NYA/lib64/"*.so
 rm -rf "$WORK"
-echo "NyaZygisk Standalone (arm64-v8a) 构建完成并已同步进 assets!"
+echo "NyaZygisk Standalone (arm64-v8a + armeabi-v7a) 构建完成并已同步进 assets!"

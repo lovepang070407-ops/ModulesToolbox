@@ -40,6 +40,61 @@ static typeof(filp_open) *p_filp_open;
 static typeof(filp_close) *p_filp_close;
 static typeof(kernel_read) *p_kernel_read;
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0) && defined(__clang__)
+#define RS_LEGACY_NOCFI noinline __attribute__((no_sanitize("cfi")))
+#else
+#define RS_LEGACY_NOCFI inline
+#endif
+
+static RS_LEGACY_NOCFI unsigned long rz_call_kln(const char *name)
+{
+	return p_kln(name);
+}
+
+static RS_LEGACY_NOCFI void rz_call_avc_ss_reset(u32 seqno)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+	p_avc_ss_reset(seqno);
+#else
+	p_avc_ss_reset(p_selinux_state->avc, seqno);
+#endif
+}
+
+static RS_LEGACY_NOCFI struct avtab_node *rz_call_avtab_search_node(struct avtab *h,
+								    struct avtab_key *key)
+{
+	return p_avtab_search_node(h, key);
+}
+
+static RS_LEGACY_NOCFI int rz_call_ebitmap_set_bit(struct ebitmap *e,
+						   unsigned long bit, int value)
+{
+	return p_ebitmap_set_bit(e, bit, value);
+}
+
+static RS_LEGACY_NOCFI int rz_call_symtab_insert(struct symtab *s,
+						 char *name, void *datum)
+{
+	return p_symtab_insert(s, name, datum);
+}
+
+static RS_LEGACY_NOCFI struct file *rz_call_filp_open(const char *filename,
+						      int flags, umode_t mode)
+{
+	return p_filp_open(filename, flags, mode);
+}
+
+static RS_LEGACY_NOCFI int rz_call_filp_close(struct file *filp, fl_owner_t id)
+{
+	return p_filp_close(filp, id);
+}
+
+static RS_LEGACY_NOCFI ssize_t rz_call_kernel_read(struct file *file, void *buf,
+						   size_t count, loff_t *pos)
+{
+	return p_kernel_read(file, buf, count, pos);
+}
+
 static int rz_resolve_symbols(void)
 {
 	struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
@@ -51,15 +106,15 @@ static int rz_resolve_symbols(void)
 	if (!p_kln)
 		return -ENOENT;
 
-	p_selinux_state = (void *)p_kln("selinux_state");
-	p_avtab_node_cachep = (void *)p_kln("avtab_node_cachep");
-	p_avc_ss_reset = (void *)p_kln("avc_ss_reset");
-	p_avtab_search_node = (void *)p_kln("avtab_search_node");
-	p_ebitmap_set_bit = (void *)p_kln("ebitmap_set_bit");
-	p_symtab_insert = (void *)p_kln("symtab_insert");
-	p_filp_open = (void *)p_kln("filp_open");
-	p_filp_close = (void *)p_kln("filp_close");
-	p_kernel_read = (void *)p_kln("kernel_read");
+	p_selinux_state = (void *)rz_call_kln("selinux_state");
+	p_avtab_node_cachep = (void *)rz_call_kln("avtab_node_cachep");
+	p_avc_ss_reset = (void *)rz_call_kln("avc_ss_reset");
+	p_avtab_search_node = (void *)rz_call_kln("avtab_search_node");
+	p_ebitmap_set_bit = (void *)rz_call_kln("ebitmap_set_bit");
+	p_symtab_insert = (void *)rz_call_kln("symtab_insert");
+	p_filp_open = (void *)rz_call_kln("filp_open");
+	p_filp_close = (void *)rz_call_kln("filp_close");
+	p_kernel_read = (void *)rz_call_kln("kernel_read");
 
 	if (!p_selinux_state || !p_avtab_node_cachep || !*p_avtab_node_cachep ||
 	    !p_avc_ss_reset || !p_avtab_search_node || !p_ebitmap_set_bit ||
@@ -151,11 +206,11 @@ static void rz_sync_constraint_list(struct constraint_node *list, u32 type_val, 
 					continue;
 				if (rz_ebitmap_get_bit(&e->type_names->types, attr_val - 1) ||
 				    rz_ebitmap_get_bit(&e->names, attr_val - 1)) {
-					if (p_ebitmap_set_bit(&e->names, type_val - 1, 1) == 0)
+					if (rz_call_ebitmap_set_bit(&e->names, type_val - 1, 1) == 0)
 						g_constraints_updated++;
 				}
 			} else if (rz_ebitmap_get_bit(&e->names, attr_val - 1)) {
-				if (p_ebitmap_set_bit(&e->names, type_val - 1, 1) == 0)
+				if (rz_call_ebitmap_set_bit(&e->names, type_val - 1, 1) == 0)
 					g_constraints_updated++;
 			}
 		}
@@ -195,11 +250,11 @@ static int rz_add_type_attr(struct policydb *db, const char *type_name,
 	    ad->value == 0 || ad->value > db->p_types.nprim)
 		return -ERANGE;
 
-	ret = p_ebitmap_set_bit(&db->type_attr_map_array[td->value - 1],
+	ret = rz_call_ebitmap_set_bit(&db->type_attr_map_array[td->value - 1],
 				ad->value - 1, 1);
 	if (ret)
 		return ret;
-	ret = p_ebitmap_set_bit(&db->type_attr_map_array[ad->value - 1],
+	ret = rz_call_ebitmap_set_bit(&db->type_attr_map_array[ad->value - 1],
 				td->value - 1, 1);
 	if (ret)
 		return ret;
@@ -233,7 +288,7 @@ static int rz_add_type_ex(struct policydb *db, const char *name,
 		if (attr2 && rz_add_type_attr(db, name, attr2) < 0)
 			pr_info("rz_sepolicy: attr %s missing for %s\n", attr2, name);
 		if (is_domain && td->value > 0 && td->value <= db->p_types.nprim)
-			p_ebitmap_set_bit(&role->types, td->value - 1, 1);
+			rz_call_ebitmap_set_bit(&role->types, td->value - 1, 1);
 		return 0;
 	}
 
@@ -275,18 +330,18 @@ static int rz_add_type_ex(struct policydb *db, const char *name,
 	new_names[old_val] = name_copy;
 	new_structs[old_val] = td;
 
-	ret = p_ebitmap_set_bit(&new_tattr[old_val], new_val - 1, 1);
+	ret = rz_call_ebitmap_set_bit(&new_tattr[old_val], new_val - 1, 1);
 	if (ret)
 		goto err_free;
 	if (a1 && a1->value > 0 && a1->value <= old_val) {
-		ret = p_ebitmap_set_bit(&new_tattr[old_val], a1->value - 1, 1);
+		ret = rz_call_ebitmap_set_bit(&new_tattr[old_val], a1->value - 1, 1);
 		if (ret)
 			goto err_free;
 	} else {
 		a1 = NULL;
 	}
 	if (a2 && a2->value > 0 && a2->value <= old_val) {
-		ret = p_ebitmap_set_bit(&new_tattr[old_val], a2->value - 1, 1);
+		ret = rz_call_ebitmap_set_bit(&new_tattr[old_val], a2->value - 1, 1);
 		if (ret)
 			goto err_free;
 	} else {
@@ -304,24 +359,24 @@ static int rz_add_type_ex(struct policydb *db, const char *name,
 	WRITE_ONCE(db->p_types.nprim, new_val);
 
 	if (a1) {
-		ret = p_ebitmap_set_bit(&db->type_attr_map_array[a1->value - 1], new_val - 1, 1);
+		ret = rz_call_ebitmap_set_bit(&db->type_attr_map_array[a1->value - 1], new_val - 1, 1);
 		if (ret)
 			pr_warn("rz_sepolicy: failed linking attr %s -> %s (%d)\n", attr1, name, ret);
 		else
 			rz_sync_constraints(db, new_val, a1->value);
 	}
 	if (a2) {
-		ret = p_ebitmap_set_bit(&db->type_attr_map_array[a2->value - 1], new_val - 1, 1);
+		ret = rz_call_ebitmap_set_bit(&db->type_attr_map_array[a2->value - 1], new_val - 1, 1);
 		if (ret)
 			pr_warn("rz_sepolicy: failed linking attr %s -> %s (%d)\n", attr2, name, ret);
 		else
 			rz_sync_constraints(db, new_val, a2->value);
 	}
-	ret = p_ebitmap_set_bit(&role->types, new_val - 1, 1);
+	ret = rz_call_ebitmap_set_bit(&role->types, new_val - 1, 1);
 	if (ret)
 		pr_warn("rz_sepolicy: failed linking role %s -> %s (%d)\n", role_name, name, ret);
 
-	ret = p_symtab_insert(&db->p_types, name_copy, td);
+	ret = rz_call_symtab_insert(&db->p_types, name_copy, td);
 	synchronize_rcu();
 	kvfree(old_names);
 	kvfree(old_structs);
@@ -394,7 +449,7 @@ static int rz_avtab_insert_ordered(struct policydb *db, struct avtab_key *key, u
 	}
 	WRITE_ONCE(db->te_avtab.nel, db->te_avtab.nel + 1);
 
-	if (!p_avtab_search_node(&db->te_avtab, key))
+	if (!rz_call_avtab_search_node(&db->te_avtab, key))
 		return -EFAULT;
 	return 1;
 }
@@ -447,7 +502,7 @@ static int rz_add_av_rule(struct policydb *db, const char *src,
 	key.target_class = (u16)cd->value;
 	key.specified = specified;
 
-	node = p_avtab_search_node(&db->te_avtab, &key);
+	node = rz_call_avtab_search_node(&db->te_avtab, &key);
 	if (node) {
 		u32 cur_val = READ_ONCE(node->datum.u.data);
 		u32 nxt_val = clear_bit ? (cur_val & ~bit) : (cur_val | bit);
@@ -487,7 +542,7 @@ static int rz_add_trans_rule(struct policydb *db, const char *src,
 	key.target_class = (u16)cd->value;
 	key.specified = AVTAB_TRANSITION;
 
-	node = p_avtab_search_node(&db->te_avtab, &key);
+	node = rz_call_avtab_search_node(&db->te_avtab, &key);
 	if (node) {
 		WRITE_ONCE(node->datum.u.data, (u32)nt->value);
 		return 1;
@@ -501,7 +556,7 @@ static int rz_set_permissive(struct policydb *db, const char *type_name)
 
 	if (!td || td->value == 0 || td->value > db->p_types.nprim)
 		return 0;
-	return p_ebitmap_set_bit(&db->permissive_map, td->value - 1, 1) == 0 ? 1 : 0;
+	return rz_call_ebitmap_set_bit(&db->permissive_map, td->value - 1, 1) == 0 ? 1 : 0;
 }
 
 static int rz_apply_extra_file(struct policydb *db, const char *path)
@@ -515,18 +570,18 @@ static int rz_apply_extra_file(struct policydb *db, const char *path)
 	if (!path || !path[0] || !p_filp_open || !p_filp_close || !p_kernel_read)
 		return 0;
 
-	f = p_filp_open(path, O_RDONLY, 0);
+	f = rz_call_filp_open(path, O_RDONLY, 0);
 	if (IS_ERR(f))
 		return 0;
 
 	buf = vzalloc(RZ_MAX_RULES_FILE + 1);
 	if (!buf) {
-		p_filp_close(f, NULL);
+		rz_call_filp_close(f, NULL);
 		return -ENOMEM;
 	}
 
-	n = p_kernel_read(f, buf, RZ_MAX_RULES_FILE, &pos);
-	p_filp_close(f, NULL);
+	n = rz_call_kernel_read(f, buf, RZ_MAX_RULES_FILE, &pos);
+	rz_call_filp_close(f, NULL);
 	if (n <= 0) {
 		vfree(buf);
 		return 0;
@@ -802,6 +857,29 @@ static const struct rz_rule rz_rules[] = {
 	{ "keystore",      "rs_core",            "unix_dgram_socket",  NULL },
 	{ "keystore",      "rs_core",            "binder",             NULL },
 
+	/* --- 3b. rs_core 联网与 netd/fwmarkd 通信（Enforcing 下终端联网必需） --- */
+	{ "rs_core", "rs_core",    "icmp_socket",            NULL },
+	{ "rs_core", "rs_core",    "packet_socket",          NULL },
+	{ "rs_core", "rs_core",    "netlink_socket",         NULL },
+	{ "rs_core", "rs_core",    "netlink_generic_socket", NULL },
+	{ "rs_core", "port_type",  "tcp_socket",             "name_connect" },
+	{ "rs_core", "port_type",  "tcp_socket",             "name_bind" },
+	{ "rs_core", "port_type",  "udp_socket",             "name_bind" },
+	{ "rs_core", "node_type",  "tcp_socket",             "node_bind" },
+	{ "rs_core", "node_type",  "udp_socket",             "node_bind" },
+	{ "rs_core", "node_type",  "rawip_socket",           "node_bind" },
+	{ "rs_core", "node_type",  "icmp_socket",            "node_bind" },
+	{ "rs_core", "netif_type", "tcp_socket",             NULL },
+	{ "rs_core", "netif_type", "udp_socket",             NULL },
+	{ "rs_core", "netif_type", "rawip_socket",           NULL },
+	{ "rs_core", "netif_type", "icmp_socket",            NULL },
+	{ "netd",    "rs_core",    "tcp_socket",             NULL },
+	{ "netd",    "rs_core",    "udp_socket",             NULL },
+	{ "netd",    "rs_core",    "rawip_socket",           NULL },
+	{ "netd",    "rs_core",    "icmp_socket",            NULL },
+	{ "netd",    "rs_core",    "unix_stream_socket",     NULL },
+	{ "netd",    "rs_core",    "unix_dgram_socket",      NULL },
+
 	/* --- 4. Zygote / SystemServer / Artd / Installd / Init / Keystore 运行 NyaZygisk 所需固定权限 --- */
 	{ "zygote",        "zygote",             "unix_stream_socket", "connectto" },
 	{ "system_server", "zygote",             "unix_stream_socket", "connectto" },
@@ -880,11 +958,7 @@ static const struct rz_rule rz_dontaudit_rules[] = {
 static void rz_flush_avc(struct selinux_policy *pol)
 {
 	u32 seqno = pol->latest_granting;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
-	p_avc_ss_reset(seqno);
-#else
-	p_avc_ss_reset(p_selinux_state->avc, seqno);
-#endif
+	rz_call_avc_ss_reset(seqno);
 }
 
 static int __init rz_sepolicy_init(void)

@@ -118,6 +118,9 @@ fun ModulesToolboxApp() {
     var hideUids by remember { mutableStateOf(RzManager.getHideUids(context)) }
     var spoofStat by remember { mutableStateOf(RzManager.getSpoofStat(context)) }
     var traceLogEnabled by remember { mutableStateOf(RzManager.getTraceLogEnabled(context)) }
+    var skipNya by remember { mutableStateOf(RzManager.getSkipNya(context)) }
+    var skipSepolicy by remember { mutableStateOf(RzManager.getSkipSepolicy(context)) }
+    var skipVfs by remember { mutableStateOf(RzManager.getSkipVfs(context)) }
     var exportDialog by remember { mutableStateOf<Pair<String, Uri?>?>(null) }
 
     var showSoftRebootConfirm by remember { mutableStateOf(false) }
@@ -597,7 +600,7 @@ fun ModulesToolboxApp() {
                                 )
                                 DropdownMenuItem(
                                     text = { Text(stringResource(R.string.reboot_soft)) },
-                                    enabled = rzStatus?.monitorRunning == true,
+                                    enabled = rzStatus?.monitorRunning == true || skipNya,
                                     leadingIcon = { Icon(Icons.Rounded.Refresh, null) },
                                     onClick = { showPowerMenu = false; showSoftRebootConfirm = true }
                                 )
@@ -719,6 +722,9 @@ fun ModulesToolboxApp() {
                     isBusy = isBusy,
                     isRefreshing = isRefreshing,
                     settingsDirty = settingsDirty,
+                    skipNya = skipNya,
+                    skipSepolicy = skipSepolicy,
+                    skipVfs = skipVfs,
                     status = rzStatus,
                     statusError = statusError,
                     onOpenManualSu = {
@@ -1015,10 +1021,13 @@ fun ModulesToolboxApp() {
                     suPath = suPath,
                     coreMode = coreMode,
                     vfsMode = vfsMode,
-                    settingsDirty = settingsDirty && rzStatus?.monitorRunning == true,
+                    settingsDirty = settingsDirty && (rzStatus?.monitorRunning == true || skipNya),
                     pid1BridgeActive = (rzStatus?.pid1Bridge ?: 0) > 0,
                     autoModScripts = autoModScripts,
                     traceLogEnabled = traceLogEnabled,
+                    skipNya = skipNya,
+                    skipSepolicy = skipSepolicy,
+                    skipVfs = skipVfs,
                     logsText = logsText,
                     onSoftReboot = { if (!isBusy) showSoftRebootConfirm = true },
                     onChangeCoreMode = { m ->
@@ -1050,6 +1059,21 @@ fun ModulesToolboxApp() {
                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                     },
                     onToggleAutoModScripts = { autoModScripts = it; RzManager.setAutoModScripts(context, it) },
+                    onToggleSkipNya = {
+                        skipNya = it
+                        RzManager.setSkipNya(context, it)
+                        settingsDirty = true
+                    },
+                    onToggleSkipSepolicy = {
+                        skipSepolicy = it
+                        RzManager.setSkipSepolicy(context, it)
+                        settingsDirty = true
+                    },
+                    onToggleSkipVfs = {
+                        skipVfs = it
+                        RzManager.setSkipVfs(context, it)
+                        settingsDirty = true
+                    },
                     onChangeSu = {
                         manualSuReason = context.getString(R.string.su_change_reason)
                         showManualSuDialog = true
@@ -1113,6 +1137,9 @@ private fun HomeTab(
     isBusy: Boolean,
     isRefreshing: Boolean,
     settingsDirty: Boolean,
+    skipNya: Boolean,
+    skipSepolicy: Boolean,
+    skipVfs: Boolean,
     status: RzStatus?,
     statusError: String,
     onOpenManualSu: () -> Unit,
@@ -1124,12 +1151,19 @@ private fun HomeTab(
     onInspectFailedLogs: () -> Unit
 ) {
     val isZh = remember { Locale.getDefault().language == "zh" }
-    val isRunning = status?.monitorRunning == true
+    val expMode = skipNya || skipSepolicy || skipVfs
+    val expParts = buildList {
+        if (skipNya) add(if (isZh) "不挂载 NyaZygisk" else "no NyaZygisk")
+        if (skipSepolicy) add(if (isZh) "不加载 rz_sepolicy.ko" else "no rz_sepolicy.ko")
+        if (skipVfs) add(if (isZh) "不加载 rs_vfs.ko" else "no rs_vfs.ko")
+    }
+    val isRunning = status?.monitorRunning == true || skipNya
     val cardColor = when {
+        !suOk -> Color(0xFF3E2723)
+        expMode -> Color(0xFF3E3018)
         status?.injected == true -> Color(0xFF1B3A2B)
         isRunning -> MaterialTheme.colorScheme.primaryContainer
-        suOk -> MaterialTheme.colorScheme.surfaceVariant
-        else -> Color(0xFF3E2723)
+        else -> MaterialTheme.colorScheme.surfaceVariant
     }
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -1140,9 +1174,10 @@ private fun HomeTab(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Icon(
                     imageVector = when {
+                        !suOk -> Icons.Rounded.Warning
+                        expMode -> Icons.Rounded.Warning
                         status?.injected == true -> Icons.Rounded.CheckCircle
-                        suOk -> Icons.Rounded.Security
-                        else -> Icons.Rounded.Warning
+                        else -> Icons.Rounded.Security
                     },
                     contentDescription = null,
                     modifier = Modifier.size(34.dp)
@@ -1151,6 +1186,8 @@ private fun HomeTab(
                     val ver = status?.coreVer.orEmpty()
                     Text(
                         text = when {
+                            !suOk -> stringResource(R.string.su_not_connected)
+                            expMode -> if (isZh) "当前处于实验环境" else "Experimental environment active"
                             status?.injected == true -> if (ver.isNotEmpty()) {
                                 stringResource(R.string.status_running_ver, ver)
                             } else {
@@ -1168,7 +1205,7 @@ private fun HomeTab(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = if (suOk) "su: $suPath" else suMessage,
+                        text = if (suOk) { if (expMode) "su: $suPath · ${expParts.joinToString(" / ")}" else "su: $suPath" } else suMessage,
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
@@ -1545,11 +1582,17 @@ private fun SettingsTab(
     pid1BridgeActive: Boolean,
     autoModScripts: Boolean,
     traceLogEnabled: Boolean,
+    skipNya: Boolean,
+    skipSepolicy: Boolean,
+    skipVfs: Boolean,
     logsText: String,
     onSoftReboot: () -> Unit,
     onChangeCoreMode: (String) -> Unit,
     onChangeVfsMode: (String) -> Unit,
     onToggleAutoModScripts: (Boolean) -> Unit,
+    onToggleSkipNya: (Boolean) -> Unit,
+    onToggleSkipSepolicy: (Boolean) -> Unit,
+    onToggleSkipVfs: (Boolean) -> Unit,
     onToggleTraceLog: (Boolean) -> Unit,
     onExportReport: () -> Unit,
     onChangeSu: () -> Unit,
@@ -1613,6 +1656,54 @@ private fun SettingsTab(
                     Text(stringResource(R.string.settings_auto_scripts_desc), style = MaterialTheme.typography.bodySmall)
                 }
                 Switch(checked = autoModScripts, onCheckedChange = onToggleAutoModScripts)
+            }
+            HorizontalDivider()
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        if (isZh) "不挂载 NyaZygisk（实验性）" else "Skip NyaZygisk (Experimental)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        if (isZh) "启动和软重启时不拉起 NyaZygisk，仅加载内核/模块，用于对照排查软重启黑屏"
+                        else "Do not start NyaZygisk on start/soft-reboot (for A/B testing)",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                Switch(checked = skipNya, onCheckedChange = onToggleSkipNya)
+            }
+            HorizontalDivider()
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        if (isZh) "不加载 rz_sepolicy.ko（实验性）" else "Skip rz_sepolicy.ko (Experimental)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        if (isZh) "跳过 SELinux 策略注入（不进入 rs_core 域，软重启与 NyaZygisk 将受限）"
+                        else "Skip SELinux policy patching (cannot enter rs_core domain)",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                Switch(checked = skipSepolicy, onCheckedChange = onToggleSkipSepolicy)
+            }
+            HorizontalDivider()
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        if (isZh) "不加载 rs_vfs.ko（实验性）" else "Skip rs_vfs.ko (Experimental)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        if (isZh) "跳过 VFS 重定向、内核隐藏与白名单 SU 驱动（若已加载会自动卸载）"
+                        else "Skip VFS redirect, stealth and SU whitelist driver",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                Switch(checked = skipVfs, onCheckedChange = onToggleSkipVfs)
             }
             HorizontalDivider()
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {

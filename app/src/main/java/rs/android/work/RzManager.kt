@@ -133,7 +133,10 @@ object RzManager {
             "RS_HIDE_UIDS=${if (getHideUids(context)) 1 else 0} " +
             "RS_SPOOF_STAT=${if (getSpoofStat(context)) 1 else 0} " +
             "RS_SE_MODE=${RootShell.shQuote(getSeMode(context))} " +
-            "RS_TRACE_LOG=${if (getTraceLogEnabled(context)) 1 else 0} "
+            "RS_TRACE_LOG=${if (getTraceLogEnabled(context)) 1 else 0} " +
+            "RS_SKIP_NYA=${if (getSkipNya(context)) 1 else 0} " +
+            "RS_SKIP_SEPOLICY=${if (getSkipSepolicy(context)) 1 else 0} " +
+            "RS_SKIP_VFS=${if (getSkipVfs(context)) 1 else 0} "
 
     private fun ctlCmd(context: Context, args: String): String =
         "${ctlEnvPrefix(context)}sh ${RootShell.shQuote("${getPayloadDir(context)}/scripts/rz_ctl.sh")} $args"
@@ -146,6 +149,9 @@ object RzManager {
     private const val KEY_HIDE_UIDS = "rs_hide_uids"
     private const val KEY_SPOOF_STAT = "rs_spoof_stat"
     private const val KEY_TRACE_LOG = "rs_trace_log"
+    private const val KEY_SKIP_NYA = "rs_skip_nya"
+    private const val KEY_SKIP_SEPOLICY = "rs_skip_sepolicy"
+    private const val KEY_SKIP_VFS = "rs_skip_vfs"
     private const val KEY_VERIFIED_KMI_UNAME = "verified_kmi_uname"
     private const val KEY_VERIFIED_KMI_VAL = "verified_kmi_val"
     private val MOD_ID_REGEX = Regex("^[A-Za-z0-9._-]+$")
@@ -202,10 +208,10 @@ object RzManager {
     }
 
     fun getSeMode(context: Context): String {
-        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getString(KEY_SE_MODE, "bl_fast")
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getString(KEY_SE_MODE, "none")
         return when (raw) {
             "kprobe", "none", "bl_fast" -> raw
-            else -> "bl_fast"
+            else -> "none"
         }
     }
 
@@ -218,21 +224,21 @@ object RzManager {
     }
 
     fun getXpHide(context: Context): Boolean =
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getBoolean(KEY_XP_HIDE, true)
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getBoolean(KEY_XP_HIDE, false)
 
     fun setXpHide(context: Context, value: Boolean) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_XP_HIDE, value).apply()
     }
 
     fun getHideZw(context: Context): Boolean =
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getBoolean(KEY_HIDE_ZW, true)
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getBoolean(KEY_HIDE_ZW, false)
 
     fun setHideZw(context: Context, value: Boolean) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_HIDE_ZW, value).apply()
     }
 
     fun getHideUids(context: Context): Boolean =
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getBoolean(KEY_HIDE_UIDS, true)
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getBoolean(KEY_HIDE_UIDS, false)
 
     fun setHideUids(context: Context, value: Boolean) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_HIDE_UIDS, value).apply()
@@ -243,6 +249,27 @@ object RzManager {
 
     fun setSpoofStat(context: Context, value: Boolean) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_SPOOF_STAT, value).apply()
+    }
+
+    fun getSkipNya(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getBoolean(KEY_SKIP_NYA, false)
+
+    fun setSkipNya(context: Context, value: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_SKIP_NYA, value).apply()
+    }
+
+    fun getSkipSepolicy(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getBoolean(KEY_SKIP_SEPOLICY, false)
+
+    fun setSkipSepolicy(context: Context, value: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_SKIP_SEPOLICY, value).apply()
+    }
+
+    fun getSkipVfs(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getBoolean(KEY_SKIP_VFS, false)
+
+    fun setSkipVfs(context: Context, value: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_SKIP_VFS, value).apply()
     }
 
     fun getTraceLogEnabled(context: Context): Boolean =
@@ -397,7 +424,10 @@ object RzManager {
             "nyazygisk/bin/zygiskd64" to "0755",
             "nyazygisk/bin/zygisk-ptrace64" to "0755",
             "nyazygisk/lib64/libzygisk.so" to "0644",
-            "nyazygisk/lib64/libsys_bridge.so" to "0644"
+            "nyazygisk/lib64/libsys_bridge.so" to "0644",
+            "nyazygisk/bin/zygiskd32" to "0755",
+            "nyazygisk/bin/zygisk-ptrace32" to "0755",
+            "nyazygisk/lib/libzygisk.so" to "0644"
         )
         for ((assetPath, mode) in files) {
             onProgress("正在释放 $assetPath ...")
@@ -406,7 +436,7 @@ object RzManager {
                     RootShell.pushStream(it, "${getPayloadDir(context)}/$assetPath", mode)
                 }
             } catch (_: Exception) {
-                if (assetPath == "bin/busybox" || assetPath == "bin/resetprop" || assetPath == "bin/rs_su" || assetPath == "bin/rs_sud") continue
+                if (assetPath == "bin/busybox" || assetPath == "bin/resetprop" || assetPath == "bin/rs_su" || assetPath == "bin/rs_sud" || assetPath == "nyazygisk/bin/zygiskd32" || assetPath == "nyazygisk/bin/zygisk-ptrace32" || assetPath == "nyazygisk/lib/libzygisk.so") continue
                 return CmdResult(-1, "", "APK 缺少内置资源: $assetPath")
             }
             if (res.code != 0) return res
@@ -986,7 +1016,7 @@ object RzManager {
             val appHeader = buildString {
                 appendLine("# App 侧状态")
                 appendLine("- 应用版本: $appVer (Android ${Build.VERSION.RELEASE} / SDK ${Build.VERSION.SDK_INT})")
-                appendLine("- 开关: core=${getCoreMode(context)} vfs=${getVfsMode(context)} se=${getSeMode(context)} xp_hide=${getXpHide(context)} hide_zw=${getHideZw(context)} hide_uids=${getHideUids(context)} spoof_stat=${getSpoofStat(context)} auto_scripts=${getAutoModScripts(context)} trace=${getTraceLogEnabled(context)}")
+                appendLine("- 开关: core=${getCoreMode(context)} vfs=${getVfsMode(context)} se=${getSeMode(context)} xp_hide=${getXpHide(context)} hide_zw=${getHideZw(context)} hide_uids=${getHideUids(context)} spoof_stat=${getSpoofStat(context)} auto_scripts=${getAutoModScripts(context)} trace=${getTraceLogEnabled(context)} skip_nya=${getSkipNya(context)} skip_se=${getSkipSepolicy(context)} skip_vfs=${getSkipVfs(context)}")
                 appendLine("- SU 路径: ${RootShell.activeSuPath ?: "(none)"}")
                 appendLine()
                 appendLine("## App 本地黑匣子 (rs_trace.log)")

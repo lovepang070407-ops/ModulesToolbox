@@ -27,5 +27,6 @@ app/src/main/assets/bin/rs_sud
 app/src/main/assets/bin/resetprop
 app/src/main/assets/nyazygisk/bin/
 app/src/main/assets/nyazygisk/lib64/
+app/src/main/assets/nyazygisk/lib/
 ci_native/
 dist/
