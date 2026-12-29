@@ -91,7 +91,7 @@ jobs:
           cp -f app/src/main/assets/bin/rs_su app/src/main/assets/bin/rs_sud app/src/main/assets/bin/resetprop ci_native/bin/
           cp -f app/src/main/assets/nyazygisk/bin/zygiskd64 app/src/main/assets/nyazygisk/bin/zygisk-ptrace64 app/src/main/assets/nyazygisk/bin/zygiskd32 app/src/main/assets/nyazygisk/bin/zygisk-ptrace32 ci_native/nyazygisk/bin/
           cp -f app/src/main/assets/nyazygisk/lib/libzygisk.so ci_native/nyazygisk/lib/
-cp -f app/src/main/assets/nyazygisk/lib64/libzygisk.so app/src/main/assets/nyazygisk/lib64/libsys_bridge.so ci_native/nyazygisk/lib64/
+          cp -f app/src/main/assets/nyazygisk/lib64/libzygisk.so app/src/main/assets/nyazygisk/lib64/libsys_bridge.so ci_native/nyazygisk/lib64/
           cp -f app/src/main/assets/nyazygisk/module.prop ci_native/nyazygisk/module.prop
           ls -lh ci_native/bin ci_native/nyazygisk/bin ci_native/nyazygisk/lib ci_native/nyazygisk/lib64
 
