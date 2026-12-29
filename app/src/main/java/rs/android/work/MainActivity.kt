@@ -117,6 +117,7 @@ fun ModulesToolboxApp() {
     var hideZw by remember { mutableStateOf(RzManager.getHideZw(context)) }
     var hideUids by remember { mutableStateOf(RzManager.getHideUids(context)) }
     var spoofStat by remember { mutableStateOf(RzManager.getSpoofStat(context)) }
+    var hideMounts by remember { mutableStateOf(RzManager.getHideMounts(context)) }
     var traceLogEnabled by remember { mutableStateOf(RzManager.getTraceLogEnabled(context)) }
     var skipNya by remember { mutableStateOf(RzManager.getSkipNya(context)) }
     var skipSepolicy by remember { mutableStateOf(RzManager.getSkipSepolicy(context)) }
@@ -918,6 +919,7 @@ fun ModulesToolboxApp() {
                     hideZw = hideZw,
                     hideUids = hideUids,
                     spoofStat = spoofStat,
+                    hideMounts = hideMounts,
                     vfsLoaded = rzStatus?.vfsLoaded == true,
                     seModeActive = rzStatus?.seModeActive ?: "off",
                     vfsStats = rzStatus?.vfsStats ?: "",
@@ -954,7 +956,7 @@ fun ModulesToolboxApp() {
                             ).show()
                         } else {
                             scope.launch {
-                                val r = withContext(Dispatchers.IO) { RzManager.applyExtraFlags(context, enabled, hideUids, spoofStat) }
+                                val r = withContext(Dispatchers.IO) { RzManager.applyExtraFlags(context, enabled, hideUids, spoofStat, hideMounts) }
                                 val msg = if (r.code == 0 && "live=1" in r.stdout) {
                                     if (isZhCur) "零宽字符拦截已实时${if (enabled) "开启" else "关闭"}"
                                     else "Zero-width guard ${if (enabled) "enabled" else "disabled"} live"
@@ -978,7 +980,7 @@ fun ModulesToolboxApp() {
                             ).show()
                         } else {
                             scope.launch {
-                                val r = withContext(Dispatchers.IO) { RzManager.applyExtraFlags(context, hideZw, enabled, spoofStat) }
+                                val r = withContext(Dispatchers.IO) { RzManager.applyExtraFlags(context, hideZw, enabled, spoofStat, hideMounts) }
                                 val msg = if (r.code == 0 && "live=1" in r.stdout) {
                                     if (isZhCur) "UID 探测隐藏已实时${if (enabled) "开启" else "关闭"}"
                                     else "UID hiding ${if (enabled) "enabled" else "disabled"} live"
@@ -1002,10 +1004,35 @@ fun ModulesToolboxApp() {
                             ).show()
                         } else {
                             scope.launch {
-                                val r = withContext(Dispatchers.IO) { RzManager.applyExtraFlags(context, hideZw, hideUids, enabled) }
+                                val r = withContext(Dispatchers.IO) { RzManager.applyExtraFlags(context, hideZw, hideUids, enabled, hideMounts) }
                                 val msg = if (r.code == 0 && "live=1" in r.stdout) {
                                     if (isZhCur) "VFS 属性伪造已实时${if (enabled) "开启" else "关闭"}"
                                     else "VFS stat spoofing ${if (enabled) "enabled" else "disabled"} live"
+                                } else {
+                                    if (isZhCur) "已保存，启动核心后生效" else "Saved (active when core starts)"
+                                }
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                refreshAll()
+                            }
+                        }
+                    }
+                    ,
+                    onToggleHideMounts = { enabled ->
+                        hideMounts = enabled
+                        val isZhCur = Locale.getDefault().language == "zh"
+                        if (!suOk) {
+                            RzManager.setHideMounts(context, enabled)
+                            Toast.makeText(
+                                context,
+                                if (isZhCur) "已保存（连接 SU 启动后生效）" else "Saved (active on start)",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            scope.launch {
+                                val r = withContext(Dispatchers.IO) { RzManager.applyExtraFlags(context, hideZw, hideUids, spoofStat, enabled) }
+                                val msg = if (r.code == 0 && "live=1" in r.stdout) {
+                                    if (isZhCur) "模块挂载隐身已实时${if (enabled) "开启" else "关闭"}"
+                                    else "Module mount hiding ${if (enabled) "enabled" else "disabled"} live"
                                 } else {
                                     if (isZhCur) "已保存，启动核心后生效" else "Saved (active when core starts)"
                                 }

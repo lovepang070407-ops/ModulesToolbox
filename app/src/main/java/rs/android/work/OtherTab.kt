@@ -23,6 +23,7 @@ fun OtherTab(
     hideZw: Boolean,
     hideUids: Boolean,
     spoofStat: Boolean,
+    hideMounts: Boolean,
     vfsLoaded: Boolean,
     seModeActive: String,
     vfsStats: String,
@@ -33,7 +34,8 @@ fun OtherTab(
     onToggleXpHide: (Boolean) -> Unit,
     onToggleHideZw: (Boolean) -> Unit,
     onToggleHideUids: (Boolean) -> Unit,
-    onToggleSpoofStat: (Boolean) -> Unit
+    onToggleSpoofStat: (Boolean) -> Unit,
+    onToggleHideMounts: (Boolean) -> Unit
 ) {
     val isZh = remember { Locale.getDefault().language == "zh" }
 
@@ -183,12 +185,34 @@ fun OtherTab(
                         fontWeight = FontWeight.Medium
                     )
                     Text(
-                        if (isZh) "伪造 VFS 替换文件与 OFS 文件的 dev/ino/uid/gid/时间戳（OFS 新增文件继承真实父目录属性）"
+                        if (isZh) "伪造 VFS/OFS 的 dev/ino/uid/gid/时间戳，并还原 /proc/*/fd 路径与 statfs 分区特征"
                         else "Spoof stat/fstat/statx dev/ino/uid/gid/timestamps for VFS & OFS files (OFS new files inherit parent)",
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
                 Switch(checked = spoofStat, onCheckedChange = onToggleSpoofStat)
+            }
+
+            HorizontalDivider()
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        if (isZh) "模块挂载隐身 (hide_mounts)" else "Module Mount Hiding (hide_mounts)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        if (isZh) "对普通应用隐藏模块触发的 OverlayFS 与 /data/adb/modules 挂载行（不影响系统原生挂载）"
+                        else "Hide module OverlayFS & /data/adb/modules lines from apps (keeps ROM overlays intact)",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                Switch(checked = hideMounts, onCheckedChange = onToggleHideMounts)
             }
         }
     }
@@ -209,10 +233,10 @@ fun OtherTab(
                 )
                 if (smap.isNotEmpty()) {
                     Text(
-                        "se_mode=${smap["mode"] ?: "-"} · xattr=${smap["xattr"] ?: "0"} · ovl=$ovlCount\n" +
+                        "se_mode=${smap["mode"] ?: "-"} · xattr=${smap["xattr"] ?: "0"} · swa_rules=${smap["swa_rules"] ?: "0"} · ovl=$ovlCount\n" +
                             "vfs_rules=${smap["rules"] ?: "0"} (open=${smap["open_rules"] ?: "0"}) · kstat_rules=${smap["kstat_rules"] ?: "0"} · rm_dirs=${smap["rm_dirs"] ?: "0"}\n" +
                             "hits: open=${smap["open"] ?: "0"} lookup=${smap["lookup"] ?: "0"} exec=${smap["exec"] ?: "0"} su=${smap["su"] ?: "0"}\n" +
-                            "stealth: se=${smap["se"] ?: "0"} swa=${smap["swa"] ?: "0"} zw=${smap["zw_hits"] ?: "0"} huid=${smap["huid"] ?: "0"} stat=${smap["kstat"] ?: "0"}",
+                            "stealth: se=${smap["se"] ?: "0"} swa=${smap["swa"] ?: "0"} zw=${smap["zw_hits"] ?: "0"} huid=${smap["huid"] ?: "0"} stat=${smap["kstat"] ?: "0"} mnt=${smap["mnt"] ?: "0"}",
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
                         lineHeight = 16.sp,

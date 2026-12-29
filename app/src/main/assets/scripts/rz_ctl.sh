@@ -12,11 +12,14 @@ MON_LOG="$PAYLOAD/stage.log"
 REBOOT_LOG="$PAYLOAD/last_inject.log"
 LOADED_STAMP="$PAYLOAD/.loaded_mods"
 VFS_RULES="$PAYLOAD/vfs.rules"
+SE_DELTA="$PAYLOAD/se_delta.rules"
+SE_DELTA_NEW="$PAYLOAD/se_delta.new"
+SE_DELTA_BOOT="$PAYLOAD/.se_delta_boot"
 VFS_HASH_FILE="$PAYLOAD/.vfs_hash"
 VFS_STATE_FILE="$PAYLOAD/.vfs_state"
 OVL_LIST="$PAYLOAD/.ovl_mounts"
 SU_STATE="${RS_SU_STATE:-/data/adb/.rs_st}"
-RS_BIN_DIR="/data/adb/.rs_bin"
+RS_BIN_DIR="$SU_STATE/bin"
 SU_ALLOW_FILE="$SU_STATE/allow.uids"
 SU_DIR_FILE="$SU_STATE/dir_name"
 SU_SOCK_FILE="$SU_STATE/sock_name"
@@ -26,6 +29,7 @@ SELF_UID_FILE="$SU_STATE/self.uid"
 HIDE_ZW_FILE="$SU_STATE/hide_zw"
 HIDE_UIDS_FILE="$SU_STATE/hide_uids"
 SPOOF_STAT_FILE="$SU_STATE/spoof_stat"
+HIDE_MOUNTS_FILE="$SU_STATE/hide_mounts"
 SE_MODE_FILE="$SU_STATE/se_mode"
 TRACE_LOG="$SU_STATE/rs_trace.log"
 TRACE_PREV="$SU_STATE/rs_trace.prev.log"
@@ -55,6 +59,10 @@ fi
 if [ "${RS_SPOOF_STAT:-}" = "0" ] || [ "${RS_SPOOF_STAT:-}" = "1" ]; then
   printf '%s' "$RS_SPOOF_STAT" > "$SPOOF_STAT_FILE" 2>/dev/null || true
   chmod 0600 "$SPOOF_STAT_FILE" 2>/dev/null || true
+fi
+if [ "${RS_HIDE_MOUNTS:-}" = "0" ] || [ "${RS_HIDE_MOUNTS:-}" = "1" ]; then
+  printf '%s' "$RS_HIDE_MOUNTS" > "$HIDE_MOUNTS_FILE" 2>/dev/null || true
+  chmod 0600 "$HIDE_MOUNTS_FILE" 2>/dev/null || true
 fi
 case "${RS_SE_MODE:-}" in
   bl_fast|kprobe|none)
@@ -100,6 +108,11 @@ read_hide_uids_flag() {
 read_spoof_stat_flag() {
   _v=$(cat "$SPOOF_STAT_FILE" 2>/dev/null | tr -cd '01')
   [ "$_v" = "1" ] && echo "1" || echo "0"
+}
+
+read_hide_mounts_flag() {
+  _v=$(cat "$HIDE_MOUNTS_FILE" 2>/dev/null | tr -cd '01')
+  [ "$_v" = "0" ] && echo "0" || echo "1"
 }
 
 read_se_mode_cfg() {
@@ -658,6 +671,7 @@ UZSHIM
       [ -e "$PAYLOAD/shims/$app" ] || ln -sf "$PAYLOAD/bin/busybox" "$PAYLOAD/shims/$app"
     done
   fi
+  rm -rf /data/adb/.rs_bin 2>/dev/null || true
   mkdir -p "$RS_BIN_DIR" 2>/dev/null || true
   chown 0:0 "$RS_BIN_DIR" 2>/dev/null || true
   chmod 0700 "$RS_BIN_DIR" 2>/dev/null || true
@@ -826,9 +840,16 @@ apply_sepolicy_if_needed() {
     if lsmod 2>/dev/null | grep -q '^rz_sepolicy '; then
       rmmod rz_sepolicy 2>/dev/null || true
     fi
+    _cur_bid=$(cut -c1-8 /proc/sys/kernel/random/boot_id 2>/dev/null)
+    _old_bid=$(cat "$SE_DELTA_BOOT" 2>/dev/null || echo "")
+    if [ -n "$_cur_bid" ] && [ "$_cur_bid" != "$_old_bid" ]; then
+      rm -f "$SE_DELTA" "$SE_DELTA_NEW"
+      printf '%s' "$_cur_bid" > "$SE_DELTA_BOOT"
+    fi
+    rm -f "$SE_DELTA_NEW"
     _er_lines=$(wc -l < "$RULES_FILE" 2>/dev/null | tr -d ' ')
     trace_log "[START] insmod rz_sepolicy.ko extra_lines=${_er_lines:-0}" sync
-    if ! insmod "$PAYLOAD/ko/rz_sepolicy.ko" "rules_file=$RULES_FILE" 2>&1; then
+    if ! insmod "$PAYLOAD/ko/rz_sepolicy.ko" "rules_file=$RULES_FILE" "delta_file=$SE_DELTA_NEW" 2>&1; then
       trace_log "[ERR] insmod rz_sepolicy.ko failed" sync
       echo "ERR: insmod rz_sepolicy.ko 失败"; return 2
     fi
@@ -837,6 +858,17 @@ apply_sepolicy_if_needed() {
     if [ "$_st_zf" = "invalid" ] || [ "$_st_rc" = "invalid" ]; then
       trace_log "[ERR] rz_sepolicy ineffective (zf=$_st_zf rc=$_st_rc)" sync
       echo "ERR: .ko 加载后策略未生效 (zf=$_st_zf rc=$_st_rc)"; return 3
+    fi
+    if [ -s "$SE_DELTA_NEW" ]; then
+      chmod 0600 "$SE_DELTA_NEW" 2>/dev/null || true
+      if [ "$(head -n 1 "$SE_DELTA_NEW" 2>/dev/null)" = "# fresh=1" ]; then
+        mv -f "$SE_DELTA_NEW" "$SE_DELTA"
+      else
+        [ -f "$SE_DELTA" ] || printf '# fresh=0\n' > "$SE_DELTA"
+        grep -v '^#' "$SE_DELTA_NEW" >> "$SE_DELTA" 2>/dev/null || true
+        rm -f "$SE_DELTA_NEW"
+      fi
+      chmod 0600 "$SE_DELTA" 2>/dev/null || true
     fi
     trace_log "[OK] rz_sepolicy applied (zf=$_st_zf rc=$_st_rc), starting rmmod" sync
     rmmod rz_sepolicy 2>/dev/null || true
@@ -1012,6 +1044,7 @@ mount_overlay_subdir() {
   done
   if [ -n "$_ldirs" ] && mount -t overlay overlay -o "lowerdir=${_ldirs}:${_target}" "$_target" 2>/dev/null; then
     printf '%s\n' "$_target" >> "$OVL_LIST"
+    printf '%s\t-\tmount_hide\n' "$_target" >> "$VFS_RULES"
     cat "$_ovl_tmp" >> "$VFS_RULES" 2>/dev/null || true
     rm -f "$_ovl_tmp" "$_ovl_seen"
     return 0
@@ -1224,6 +1257,15 @@ sync_spoof_stat_kernel() {
   ' _ "$_ss" || true
 }
 
+sync_hide_mounts_kernel() {
+  _hm=$(read_hide_mounts_flag)
+  [ -d /sys/module/rs_vfs/parameters ] || return 0
+  run_in_core /system/bin/sh -c '
+    [ -e /sys/module/rs_vfs/parameters/hide_mounts ] || exit 0
+    printf "%s\n" "$1" > /sys/module/rs_vfs/parameters/hide_mounts 2>/dev/null || true
+  ' _ "$_hm" || true
+}
+
 sync_root_tools_kernel() {
   [ -d /sys/module/rs_vfs/parameters ] || return 0
   _rsu=""
@@ -1366,7 +1408,8 @@ su_ensure_runtime() {
     _hcsv=$(read_hide_uids_csv)
     _zw=$(read_hide_zw_flag)
     _ss=$(read_spoof_stat_flag)
-    insmod "$PAYLOAD/ko/rs_vfs.ko" "rules_file=$VFS_RULES" "hide_se=$_hide_se" "hide_zw=$_zw" "spoof_stat=$_ss" "se_mode=$_se_mode" "hide_file=$PAYLOAD/extra.rules" "su_target=$_cpath" "su_uids=$_csv" "hide_uids=$_hcsv" "root_su=$RS_BIN_DIR/su" "root_rp=$RS_BIN_DIR/resetprop" 2>&1 || {
+    _hm=$(read_hide_mounts_flag)
+    insmod "$PAYLOAD/ko/rs_vfs.ko" "rules_file=$VFS_RULES" "hide_se=$_hide_se" "hide_zw=$_zw" "spoof_stat=$_ss" "hide_mounts=$_hm" "se_mode=$_se_mode" "hide_file=$PAYLOAD/extra.rules" "delta_file=$SE_DELTA" "su_target=$_cpath" "su_uids=$_csv" "hide_uids=$_hcsv" "root_su=$RS_BIN_DIR/su" "root_rp=$RS_BIN_DIR/resetprop" 2>&1 || {
       echo "ERR: insmod rs_vfs.ko 失败"; return 9;
     }
     dmesg 2>/dev/null | grep 'rs_vfs: active!' | tail -n 1 > "$VFS_STATE_FILE" 2>/dev/null || true
@@ -1491,9 +1534,10 @@ apply_vfs_if_needed() {
   _pre_hcsv=$(read_hide_uids_csv)
   _zw=$(read_hide_zw_flag)
   _ss=$(read_spoof_stat_flag)
+  _hm=$(read_hide_mounts_flag)
 
   _need_rs_vfs=0
-  if [ "$_hide_se" = "1" ] || [ "$_zw" = "1" ] || [ -s "$VFS_RULES" ] || [ -n "$_pre_su_csv" ] || [ -n "$_pre_hcsv" ]; then
+  if [ "$_hide_se" = "1" ] || [ "$_zw" = "1" ] || [ "$_ss" = "1" ] || [ -s "$OVL_LIST" ] || [ -s "$VFS_RULES" ] || [ -n "$_pre_su_csv" ] || [ -n "$_pre_hcsv" ]; then
     _need_rs_vfs=1
   fi
 
@@ -1504,7 +1548,8 @@ apply_vfs_if_needed() {
     VKO_H=$(md5sum "$PAYLOAD/ko/rs_vfs.ko" 2>/dev/null | awk '{print $1}')
     VRU_H=$(md5sum "$VFS_RULES" 2>/dev/null | awk '{print $1}')
     ERU_H=$(md5sum "$PAYLOAD/extra.rules" 2>/dev/null | awk '{print $1}')
-    CUR_VH="${VKO_H}_${VRU_H}_${ERU_H}_${semode}_${_ovl_devs}"
+    SDELTA_H=$(md5sum "$SE_DELTA" 2>/dev/null | awk '{print $1}')
+    CUR_VH="${VKO_H}_${VRU_H}_${ERU_H}_${SDELTA_H}_${semode}_${_ovl_devs}"
     OLD_VH=$(cat "$VFS_HASH_FILE" 2>/dev/null || echo "")
 
     if [ "$VFS_LOADED" != "1" ] || [ "$CUR_VH" != "$OLD_VH" ]; then
@@ -1517,12 +1562,12 @@ apply_vfs_if_needed() {
       _vr_lines=$(wc -l < "$VFS_RULES" 2>/dev/null | tr -d ' ')
       trace_log "[START] insmod rs_vfs.ko vmode=$vmode se_mode=$semode hide_se=$_hide_se hide_zw=$_zw spoof_stat=$_ss vfs_lines=${_vr_lines:-0}" sync
       if [ -n "$_pre_su_csv" ] && [ -n "$_pre_su_d" ] && [ -x "/data/$_pre_su_d/su" ]; then
-        insmod "$PAYLOAD/ko/rs_vfs.ko" "rules_file=$VFS_RULES" "hide_se=$_hide_se" "hide_zw=$_zw" "spoof_stat=$_ss" "se_mode=$semode" "hide_file=$PAYLOAD/extra.rules" "su_target=/data/$_pre_su_d/su" "su_uids=$_pre_su_csv" "hide_uids=$_pre_hcsv" "root_su=$RS_BIN_DIR/su" "root_rp=$RS_BIN_DIR/resetprop" 2>&1 || {
+        insmod "$PAYLOAD/ko/rs_vfs.ko" "rules_file=$VFS_RULES" "hide_se=$_hide_se" "hide_zw=$_zw" "spoof_stat=$_ss" "hide_mounts=$_hm" "se_mode=$semode" "hide_file=$PAYLOAD/extra.rules" "delta_file=$SE_DELTA" "su_target=/data/$_pre_su_d/su" "su_uids=$_pre_su_csv" "hide_uids=$_pre_hcsv" "root_su=$RS_BIN_DIR/su" "root_rp=$RS_BIN_DIR/resetprop" 2>&1 || {
           trace_log "[ERR] insmod rs_vfs.ko failed" sync
           echo "ERR: insmod rs_vfs.ko 失败"; return 5;
         }
       else
-        insmod "$PAYLOAD/ko/rs_vfs.ko" "rules_file=$VFS_RULES" "hide_se=$_hide_se" "hide_zw=$_zw" "spoof_stat=$_ss" "se_mode=$semode" "hide_file=$PAYLOAD/extra.rules" "hide_uids=$_pre_hcsv" "root_su=$RS_BIN_DIR/su" "root_rp=$RS_BIN_DIR/resetprop" 2>&1 || {
+        insmod "$PAYLOAD/ko/rs_vfs.ko" "rules_file=$VFS_RULES" "hide_se=$_hide_se" "hide_zw=$_zw" "spoof_stat=$_ss" "hide_mounts=$_hm" "se_mode=$semode" "hide_file=$PAYLOAD/extra.rules" "delta_file=$SE_DELTA" "hide_uids=$_pre_hcsv" "root_su=$RS_BIN_DIR/su" "root_rp=$RS_BIN_DIR/resetprop" 2>&1 || {
           trace_log "[ERR] insmod rs_vfs.ko failed" sync
           echo "ERR: insmod rs_vfs.ko 失败"; return 5;
         }
@@ -1546,6 +1591,7 @@ apply_vfs_if_needed() {
   sync_hide_uids_kernel
   sync_hide_zw_kernel
   sync_spoof_stat_kernel
+  sync_hide_mounts_kernel
   sync_root_tools_kernel
   return 0
 }
@@ -1835,7 +1881,7 @@ case "$CMD" in
       rmmod rs_vfs 2>/dev/null || echo "WARN: rmmod rs_vfs 失败" >&2
     fi
     cleanup_vector_dex2oat
-    rm -rf "$RS_BIN_DIR"
+    rm -rf "$RS_BIN_DIR" /data/adb/.rs_bin
     rm -f "$VFS_HASH_FILE" "$VFS_STATE_FILE" "$PAYLOAD/.vfs_mode"
     trace_log "[OK] cmd=stop done" sync
     echo "OK: 核心与驱动已停止"
@@ -1845,21 +1891,25 @@ case "$CMD" in
     _zw="${ARG2:-0}"
     _hu="${ARG3:-0}"
     _ss="${ARG4:-0}"
+    _hm="${ARG5:-$(read_hide_mounts_flag)}"
     [ "$_zw" = "1" ] || _zw="0"
     [ "$_hu" = "1" ] || _hu="0"
     [ "$_ss" = "1" ] || _ss="0"
+    [ "$_hm" = "0" ] || _hm="1"
     printf '%s' "$_zw" > "$HIDE_ZW_FILE"
     printf '%s' "$_hu" > "$HIDE_UIDS_FILE"
     printf '%s' "$_ss" > "$SPOOF_STAT_FILE"
-    chmod 0600 "$HIDE_ZW_FILE" "$HIDE_UIDS_FILE" "$SPOOF_STAT_FILE" 2>/dev/null || true
+    printf '%s' "$_hm" > "$HIDE_MOUNTS_FILE"
+    chmod 0600 "$HIDE_ZW_FILE" "$HIDE_UIDS_FILE" "$SPOOF_STAT_FILE" "$HIDE_MOUNTS_FILE" 2>/dev/null || true
     _live=0
     if [ -d /sys/module/rs_vfs/parameters ]; then
       sync_hide_zw_kernel
       sync_hide_uids_kernel
       sync_spoof_stat_kernel
+      sync_hide_mounts_kernel
       _live=1
     fi
-    echo "OK: zw=$_zw hide_uids=$_hu spoof_stat=$_ss live=$_live"
+    echo "OK: zw=$_zw hide_uids=$_hu spoof_stat=$_ss hide_mounts=$_hm live=$_live"
     ;;
 
   clear_logs)
@@ -1905,7 +1955,7 @@ case "$CMD" in
       echo "runcon_probe: missing"
     fi
     echo "su_allow_uids: $(read_su_allow_csv)"
-    echo "hide_zw=$(read_hide_zw_flag) hide_uids=$(read_hide_uids_flag) spoof_stat=$(read_spoof_stat_flag) se_mode_cfg=$(read_se_mode_cfg) skip_nya=$(read_skip_nya_flag) skip_se=$(read_skip_sepolicy_flag) skip_vfs=$(read_skip_vfs_flag)"
+    echo "hide_zw=$(read_hide_zw_flag) hide_uids=$(read_hide_uids_flag) spoof_stat=$(read_spoof_stat_flag) hide_mounts=$(read_hide_mounts_flag) se_mode_cfg=$(read_se_mode_cfg) skip_nya=$(read_skip_nya_flag) skip_se=$(read_skip_sepolicy_flag) skip_vfs=$(read_skip_vfs_flag)"
     echo "rs_bin: $(ls -l "$RS_BIN_DIR" 2>/dev/null | tr '\n' '; ' || echo none)"
     echo '```'
     echo ""
@@ -2135,7 +2185,7 @@ case "$CMD" in
         [ -f "$d/disable" ] && continue
         if [ -f "$d/post-fs-data.sh" ]; then
           echo "[$(date)] post-fs-data.sh: $id" >> "$REBOOT_LOG"
-          (cd "$d" && MODDIR="$d" run_in_core /system/bin/sh "$d/post-fs-data.sh") >> "$PAYLOAD/svc_${id}.log" 2>&1 || true
+          (cd "$d" && MODDIR="$d" PATH="$RS_BIN_DIR:$PAYLOAD/shims:$PATH" run_in_core /system/bin/sh "$d/post-fs-data.sh") >> "$PAYLOAD/svc_${id}.log" 2>&1 || true
         fi
       done
       if [ -x "$PAYLOAD/shims/resetprop" ]; then
@@ -2163,11 +2213,11 @@ case "$CMD" in
       D2O_REPLACED=1
     fi
 
-    printf '#!/system/bin/sh\nPAYLOAD="%s"\nTRACE_LOG="%s"\nTRACE_EN_FILE="%s"\nOLD_Z64="%s"\nMON_PID="%s"\nWANT_MODE="%s"\nAUTO_SCRIPTS="%s"\nXP_HIDE="%s"\nD2O_REPLACED="%s"\nSKIP_NYA="%s"\n' \
-      "$PAYLOAD" "$TRACE_LOG" "$TRACE_EN_FILE" "$OLD_Z64" "$MPID" "$WANT_MODE" "$AUTO_SCRIPTS" "$XP_HIDE" "$D2O_REPLACED" "$SKIP_NYA" > "$SOFT_REBOOT_SH"
+    printf '#!/system/bin/sh\nPAYLOAD="%s"\nRS_BIN_DIR="%s"\nTRACE_LOG="%s"\nTRACE_EN_FILE="%s"\nOLD_Z64="%s"\nMON_PID="%s"\nWANT_MODE="%s"\nAUTO_SCRIPTS="%s"\nXP_HIDE="%s"\nD2O_REPLACED="%s"\nSKIP_NYA="%s"\n' \
+      "$PAYLOAD" "$RS_BIN_DIR" "$TRACE_LOG" "$TRACE_EN_FILE" "$OLD_Z64" "$MPID" "$WANT_MODE" "$AUTO_SCRIPTS" "$XP_HIDE" "$D2O_REPLACED" "$SKIP_NYA" > "$SOFT_REBOOT_SH"
     cat >> "$SOFT_REBOOT_SH" <<'EOS'
 unset LD_PRELOAD LD_LIBRARY_PATH
-export PATH="/data/adb/.rs_bin:$PAYLOAD/shims:/system/bin:/system/xbin:/vendor/bin:$PATH"
+export PATH="$RS_BIN_DIR:$PAYLOAD/shims:/system/bin:/system/xbin:/vendor/bin:$PATH"
 MODROOT="/data/adb/modules"
 MODDIR="$MODROOT/zygisksu"
 VFS_RULES="$PAYLOAD/vfs.rules"
@@ -2421,7 +2471,7 @@ if [ "$AUTO_SCRIPTS" = "1" ] && [ "$D2O_REPLACED" = "1" ]; then
   done
   [ "$_cur" -gt 0 ] 2>/dev/null && sleep 0.2
   umount_dex2oat_ns 1
-  for _zp in $(pidof zygote64 webview_zygote 2>/dev/null); do
+  for _zp in $(pidof zygote zygote64 webview_zygote usap64 usap32 artd installd 2>/dev/null); do
     umount_dex2oat_ns "$_zp"
   done
   echo "[$(date)] dex2oat umounted (PID1_left=$(grep -c '/apex/com.android.art/bin/dex2oat' /proc/1/mountinfo 2>/dev/null || true))" >> "$LOG"
@@ -2709,7 +2759,7 @@ RCUST
       echo ""
       echo "=== rs_vfs 实时统计 ==="
       cat /sys/module/rs_vfs/parameters/stats 2>/dev/null
-      echo "hide_zw=$(cat /sys/module/rs_vfs/parameters/hide_zw 2>/dev/null) spoof_stat=$(cat /sys/module/rs_vfs/parameters/spoof_stat 2>/dev/null) hide_uids=$(cat /sys/module/rs_vfs/parameters/hide_uids 2>/dev/null) su_uids=$(cat /sys/module/rs_vfs/parameters/su_uids 2>/dev/null)"
+      echo "hide_zw=$(cat /sys/module/rs_vfs/parameters/hide_zw 2>/dev/null) spoof_stat=$(cat /sys/module/rs_vfs/parameters/spoof_stat 2>/dev/null) hide_mounts=$(cat /sys/module/rs_vfs/parameters/hide_mounts 2>/dev/null) hide_uids=$(cat /sys/module/rs_vfs/parameters/hide_uids 2>/dev/null) su_uids=$(cat /sys/module/rs_vfs/parameters/su_uids 2>/dev/null)"
     fi
     if [ -s "$OVL_LIST" ]; then
       echo "OVL_MOUNTS:"

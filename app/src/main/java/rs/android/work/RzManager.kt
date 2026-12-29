@@ -132,6 +132,7 @@ object RzManager {
             "RS_HIDE_ZW=${if (getHideZw(context)) 1 else 0} " +
             "RS_HIDE_UIDS=${if (getHideUids(context)) 1 else 0} " +
             "RS_SPOOF_STAT=${if (getSpoofStat(context)) 1 else 0} " +
+            "RS_HIDE_MOUNTS=${if (getHideMounts(context)) 1 else 0} " +
             "RS_SE_MODE=${RootShell.shQuote(getSeMode(context))} " +
             "RS_TRACE_LOG=${if (getTraceLogEnabled(context)) 1 else 0} " +
             "RS_SKIP_NYA=${if (getSkipNya(context)) 1 else 0} " +
@@ -148,6 +149,7 @@ object RzManager {
     private const val KEY_HIDE_ZW = "rs_hide_zw"
     private const val KEY_HIDE_UIDS = "rs_hide_uids"
     private const val KEY_SPOOF_STAT = "rs_spoof_stat"
+    private const val KEY_HIDE_MOUNTS = "rs_hide_mounts"
     private const val KEY_TRACE_LOG = "rs_trace_log"
     private const val KEY_SKIP_NYA = "rs_skip_nya"
     private const val KEY_SKIP_SEPOLICY = "rs_skip_sepolicy"
@@ -251,6 +253,13 @@ object RzManager {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_SPOOF_STAT, value).apply()
     }
 
+    fun getHideMounts(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getBoolean(KEY_HIDE_MOUNTS, true)
+
+    fun setHideMounts(context: Context, value: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_HIDE_MOUNTS, value).apply()
+    }
+
     fun getSkipNya(context: Context): Boolean =
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getBoolean(KEY_SKIP_NYA, false)
 
@@ -310,6 +319,16 @@ object RzManager {
         runCatching {
             File(context.filesDir, "rs_trace.log").delete()
             File(context.filesDir, "rs_trace.prev.log").delete()
+        }
+    }
+
+    fun ensureTerminalHelper(context: Context): CmdResult {
+        return try {
+            context.assets.open("bin/rs_sud").use {
+                RootShell.pushStream(it, "${getPayloadDir(context)}/bin/rs_sud", "0755")
+            }
+        } catch (e: Exception) {
+            CmdResult(-1, "", "读取 rs_sud 失败: ${e.message}")
         }
     }
 
@@ -967,14 +986,21 @@ object RzManager {
         return RootShell.exec(ctlCmd(context, "stop"), 30000L)
     }
 
-    fun applyExtraFlags(context: Context, hideZw: Boolean, hideUids: Boolean, spoofStat: Boolean): CmdResult {
+    fun applyExtraFlags(
+        context: Context,
+        hideZw: Boolean,
+        hideUids: Boolean,
+        spoofStat: Boolean,
+        hideMounts: Boolean
+    ): CmdResult {
         setHideZw(context, hideZw)
         setHideUids(context, hideUids)
         setSpoofStat(context, spoofStat)
+        setHideMounts(context, hideMounts)
         val p = pushCtlOnly(context)
         if (p.code != 0) return p
         return RootShell.exec(
-            ctlCmd(context, "sync_extra_flags ${if (hideZw) 1 else 0} ${if (hideUids) 1 else 0} ${if (spoofStat) 1 else 0}"),
+            ctlCmd(context, "sync_extra_flags ${if (hideZw) 1 else 0} ${if (hideUids) 1 else 0} ${if (spoofStat) 1 else 0} ${if (hideMounts) 1 else 0}"),
             15000L
         )
     }
@@ -1016,7 +1042,7 @@ object RzManager {
             val appHeader = buildString {
                 appendLine("# App 侧状态")
                 appendLine("- 应用版本: $appVer (Android ${Build.VERSION.RELEASE} / SDK ${Build.VERSION.SDK_INT})")
-                appendLine("- 开关: core=${getCoreMode(context)} vfs=${getVfsMode(context)} se=${getSeMode(context)} xp_hide=${getXpHide(context)} hide_zw=${getHideZw(context)} hide_uids=${getHideUids(context)} spoof_stat=${getSpoofStat(context)} auto_scripts=${getAutoModScripts(context)} trace=${getTraceLogEnabled(context)} skip_nya=${getSkipNya(context)} skip_se=${getSkipSepolicy(context)} skip_vfs=${getSkipVfs(context)}")
+                appendLine("- 开关: core=${getCoreMode(context)} vfs=${getVfsMode(context)} se=${getSeMode(context)} xp_hide=${getXpHide(context)} hide_zw=${getHideZw(context)} hide_uids=${getHideUids(context)} spoof_stat=${getSpoofStat(context)} hide_mounts=${getHideMounts(context)} auto_scripts=${getAutoModScripts(context)} trace=${getTraceLogEnabled(context)} skip_nya=${getSkipNya(context)} skip_se=${getSkipSepolicy(context)} skip_vfs=${getSkipVfs(context)}")
                 appendLine("- SU 路径: ${RootShell.activeSuPath ?: "(none)"}")
                 appendLine()
                 appendLine("## App 本地黑匣子 (rs_trace.log)")

@@ -732,7 +732,273 @@ static int patch_client(const char *src_path, const char *dst_path, const char *
     return 0;
 }
 
+static int run_pty_standalone(int argc, char **argv) {
+    bool mount_master = false;
+    unsigned short cols = 80, rows = 24;
+    const char *shell = "/system/bin/sh";
+    const char *bin_dir = "";
+
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--mount-master") == 0) {
+            mount_master = true;
+        } else if (strcmp(argv[i], "--cols") == 0 && i + 1 < argc) {
+            long v = strtol(argv[++i], NULL, 10);
+            if (v >= 20 && v <= 400) cols = (unsigned short)v;
+        } else if (strcmp(argv[i], "--rows") == 0 && i + 1 < argc) {
+            long v = strtol(argv[++i], NULL, 10);
+            if (v >= 6 && v <= 200) rows = (unsigned short)v;
+        } else if (strcmp(argv[i], "--shell") == 0 && i + 1 < argc) {
+            shell = argv[++i];
+        } else if (strcmp(argv[i], "--bin-dir") == 0 && i + 1 < argc) {
+            bin_dir = argv[++i];
+        }
+    }
+
+    int ptm = -1;
+    char pts_path[64];
+    pts_path[0] = '\0';
+    if (alloc_pty_pair(&ptm, pts_path, sizeof(pts_path), 0, 0) != 0) {
+        perror("rs_sud --pty: alloc_pty_pair");
+        return 1;
+    }
+
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_row = rows;
+    ws.ws_col = cols;
+    (void)ioctl(ptm, TIOCSWINSZ, &ws);
+
+    if (pipe2(g_worker_chld_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        g_worker_chld_pipe[0] = -1;
+        g_worker_chld_pipe[1] = -1;
+    }
+    signal(SIGPIPE, SIG_IGN);
+    struct sigaction chld_sa;
+    memset(&chld_sa, 0, sizeof(chld_sa));
+    chld_sa.sa_handler = (g_worker_chld_pipe[0] >= 0) ? on_worker_chld : SIG_DFL;
+    chld_sa.sa_flags = SA_NOCLDSTOP;
+    sigaction(SIGCHLD, &chld_sa, NULL);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("rs_sud --pty: fork");
+        close(ptm);
+        return 1;
+    }
+
+    if (pid == 0) {
+        signal(SIGINT, SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
+        if (g_worker_chld_pipe[0] >= 0) { close(g_worker_chld_pipe[0]); g_worker_chld_pipe[0] = -1; }
+        if (g_worker_chld_pipe[1] >= 0) { close(g_worker_chld_pipe[1]); g_worker_chld_pipe[1] = -1; }
+        close(ptm);
+
+        if (mount_master) {
+            int nsfd = open("/proc/1/ns/mnt", O_RDONLY | O_CLOEXEC);
+            if (nsfd >= 0) {
+                (void)setns(nsfd, CLONE_NEWNS);
+                close(nsfd);
+            }
+        }
+
+        setsid();
+        int pts_fd = open(pts_path, O_RDWR);
+        if (pts_fd < 0) _exit(126);
+        (void)ioctl(pts_fd, TIOCSCTTY, 0);
+        dup2(pts_fd, 0);
+        dup2(pts_fd, 1);
+        dup2(pts_fd, 2);
+        if (pts_fd > 2) close(pts_fd);
+
+        (void)chdir("/");
+        umask(0022);
+
+        char arg0[RS_SU_MAX_SHELL + 2];
+        const char *base = strrchr(shell, '/');
+        base = base ? base + 1 : shell;
+        snprintf(arg0, sizeof(arg0), "-%s", base);
+        char *exec_argv[] = { arg0, NULL };
+
+        char *exec_env[RS_SU_MAX_ENV + 16];
+        size_t ei = 0;
+        if (environ) {
+            for (size_t i = 0; environ[i] && ei < RS_SU_MAX_ENV; i++) {
+                if (strncmp(environ[i], "TERM=", 5) == 0 ||
+                    strncmp(environ[i], "HOME=", 5) == 0 ||
+                    strncmp(environ[i], "USER=", 5) == 0 ||
+                    strncmp(environ[i], "LOGNAME=", 8) == 0 ||
+                    strncmp(environ[i], "PATH=", 5) == 0 ||
+                    strncmp(environ[i], "SHELL=", 6) == 0 ||
+                    strncmp(environ[i], "LD_PRELOAD=", 11) == 0 ||
+                    strncmp(environ[i], "LD_LIBRARY_PATH=", 16) == 0) {
+                    continue;
+                }
+                if (is_kept_env_key(environ[i])) {
+                    exec_env[ei++] = environ[i];
+                }
+            }
+        }
+        exec_env[ei++] = "TERM=xterm-256color";
+        exec_env[ei++] = "COLORTERM=truecolor";
+        exec_env[ei++] = "HOME=/";
+        exec_env[ei++] = "USER=root";
+        exec_env[ei++] = "LOGNAME=root";
+
+        char shell_env[RS_SU_MAX_SHELL + 8];
+        snprintf(shell_env, sizeof(shell_env), "SHELL=%s", shell);
+        exec_env[ei++] = shell_env;
+
+        char path_env[1024];
+        if (bin_dir[0]) {
+            snprintf(path_env, sizeof(path_env),
+                     "PATH=%s:/system/bin:/system/xbin:/vendor/bin:/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin",
+                     bin_dir);
+        } else {
+            snprintf(path_env, sizeof(path_env),
+                     "PATH=/system/bin:/system/xbin:/vendor/bin:/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin");
+        }
+        exec_env[ei++] = path_env;
+        exec_env[ei] = NULL;
+
+        execve(shell, exec_argv, exec_env);
+        _exit(127);
+    }
+
+    static const char rsz_pfx[] = "\x1b]777;resize;";
+    const size_t rsz_pfx_len = sizeof(rsz_pfx) - 1;
+    char ctrl_buf[48];
+    size_t ctrl_len = 0;
+
+    bool in_open = true;
+    bool ptm_open = true;
+    int status = 0;
+    bool reaped = false;
+    uint8_t buf[4096];
+
+    while (ptm_open) {
+        pid_t wp = waitpid(pid, &status, WNOHANG);
+        if (wp == pid) {
+            reaped = true;
+        }
+
+        struct pollfd pfds[3];
+        pfds[0].fd = ptm;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].fd = in_open ? STDIN_FILENO : -1;
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+        pfds[2].fd = g_worker_chld_pipe[0];
+        pfds[2].events = POLLIN;
+        pfds[2].revents = 0;
+
+        int timeout_ms = (ctrl_len > 0) ? 15 : (reaped ? 20 : -1);
+        int pr = poll(pfds, 3, timeout_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) {
+            if (ctrl_len > 0) {
+                (void)write_fd_all(ptm, (const uint8_t *)ctrl_buf, ctrl_len);
+                ctrl_len = 0;
+            }
+            if (reaped) break;
+            continue;
+        }
+        if (pfds[2].revents & POLLIN) {
+            drain_chld_pipe();
+            if (waitpid(pid, &status, WNOHANG) == pid) reaped = true;
+        }
+        if (pfds[0].revents & POLLIN) {
+            ssize_t n = read(ptm, buf, sizeof(buf));
+            if (n > 0) {
+                (void)write_fd_all(STDOUT_FILENO, buf, (size_t)n);
+            } else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+                ptm_open = false;
+            }
+        } else if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            ptm_open = false;
+        }
+
+        if (in_open && (pfds[1].revents & POLLIN)) {
+            ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+            if (n > 0) {
+                size_t pass_start = 0;
+                for (size_t i = 0; i < (size_t)n; i++) {
+                    uint8_t ch = buf[i];
+                    if (ctrl_len > 0) {
+                        ctrl_buf[ctrl_len++] = (char)ch;
+                        if (ctrl_len <= rsz_pfx_len) {
+                            if (memcmp(ctrl_buf, rsz_pfx, ctrl_len) != 0) {
+                                (void)write_fd_all(ptm, (const uint8_t *)ctrl_buf, ctrl_len);
+                                ctrl_len = 0;
+                            }
+                        } else if (ch == '\x07') {
+                            ctrl_buf[ctrl_len - 1] = '\0';
+                            int rr = 0, cc = 0;
+                            if (sscanf(ctrl_buf + rsz_pfx_len, "%d;%d", &rr, &cc) == 2 &&
+                                rr >= 6 && rr <= 200 && cc >= 20 && cc <= 400) {
+                                struct winsize nws;
+                                memset(&nws, 0, sizeof(nws));
+                                nws.ws_row = (unsigned short)rr;
+                                nws.ws_col = (unsigned short)cc;
+                                (void)ioctl(ptm, TIOCSWINSZ, &nws);
+                            } else {
+                                ctrl_buf[ctrl_len - 1] = '\x07';
+                                (void)write_fd_all(ptm, (const uint8_t *)ctrl_buf, ctrl_len);
+                            }
+                            ctrl_len = 0;
+                        } else if (((ch < '0' || ch > '9') && ch != ';') ||
+                                   ctrl_len >= sizeof(ctrl_buf) - 1) {
+                            (void)write_fd_all(ptm, (const uint8_t *)ctrl_buf, ctrl_len);
+                            ctrl_len = 0;
+                        }
+                        pass_start = i + 1;
+                    } else if (ch == 0x1b) {
+                        if (i > pass_start) {
+                            (void)write_fd_all(ptm, buf + pass_start, i - pass_start);
+                        }
+                        ctrl_buf[0] = (char)ch;
+                        ctrl_len = 1;
+                        pass_start = i + 1;
+                    }
+                }
+                if (ctrl_len == 0 && (size_t)n > pass_start) {
+                    (void)write_fd_all(ptm, buf + pass_start, (size_t)n - pass_start);
+                }
+            } else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+                in_open = false;
+                break;
+            }
+        } else if (in_open && (pfds[1].revents & (POLLHUP | POLLERR | POLLNVAL))) {
+            in_open = false;
+            break;
+        }
+    }
+
+    close(ptm);
+    if (!reaped) {
+        (void)kill(-pid, SIGHUP);
+        reaped = terminate_child(pid, true, &status);
+    }
+    if (!reaped) {
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
+    if (g_worker_chld_pipe[0] >= 0) { close(g_worker_chld_pipe[0]); g_worker_chld_pipe[0] = -1; }
+    if (g_worker_chld_pipe[1] >= 0) { close(g_worker_chld_pipe[1]); g_worker_chld_pipe[1] = -1; }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--pty") == 0) {
+        return run_pty_standalone(argc, argv);
+    }
     if (argc == 5 && strcmp(argv[1], "--patch-client") == 0) {
         return patch_client(argv[2], argv[3], argv[4]);
     }
