@@ -1214,7 +1214,7 @@ break;
 return 0;
 }
 
-static bool rs_zw_match_name(int dfd, const char *name, size_t nlen)
+static noinline bool rs_zw_match_name(int dfd, const char *name, size_t nlen)
 {
 size_t i, tlen = 0, clen = 0, first_zw_tmp = RS_VFS_MAX_PATH;
 bool has_hi = false, saw_zw = false, match = false, has_dd = false;
@@ -1324,7 +1324,26 @@ return true;
 return false;
 }
 
-static __maybe_unused bool rs_zw_should_block_user(int dfd, const char __user *upath)
+static __maybe_unused __always_inline bool rs_zw_might_match_user(const char __user *upath)
+{
+	unsigned char c0, c1;
+
+	if (unlikely(!upath))
+		return false;
+	if (unlikely(get_user(c0, (const unsigned char __user *)upath) != 0))
+		return false;
+	if (c0 != '/')
+		return c0 != '\0';
+	if (unlikely(get_user(c1, (const unsigned char __user *)(upath + 1)) != 0))
+		return false;
+	if (likely(c1 != '/' && c1 != '.' &&
+		   (c1 | 0x20) != 's' && (c1 | 0x20) != 'm' &&
+		   (c1 | 0x20) != 'd' && c1 < 0x80))
+		return false;
+	return true;
+}
+
+static __maybe_unused noinline bool rs_zw_should_block_user(int dfd, const char __user *upath)
 {
 char raw[RS_VFS_MAX_PATH];
 long copied;
@@ -1487,7 +1506,7 @@ return rcfg && ((rcfg->su_len > 0 && rs_is_su_path(norm)) ||
 return rs_is_su_path(norm);
 }
 
-static __maybe_unused const char *rs_resolve_su_rp_target_user(int dfd, const char __user *upath,
+static __maybe_unused noinline const char *rs_resolve_su_rp_target_user(int dfd, const char __user *upath,
        bool is_root)
 {
 char raw[RS_VFS_MAX_PATH];
@@ -2385,19 +2404,9 @@ return true;
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-static __maybe_unused noinline long rs_hook_sys_faccessat(const struct pt_regs *regs)
+static __maybe_unused noinline long rs_fa_su_slow(const struct pt_regs *regs, long rv)
 {
-atomic_long_t *inf;
-long rv;
-
-inf = rs_inflight_enter();
-if (unlikely(READ_ONCE(hide_zw) && regs &&
-		     rs_zw_should_block_user((int)regs->regs[0], (const char __user *)regs->regs[1]))) {
-		rs_inflight_exit(inf);
-		return -ENOENT;
-	}
-	rv = orig_sys_fa(regs);
-if (rv == -ENOENT && in_task() && current->mm && regs) {
+if (in_task() && current->mm) {
 u32 uid = from_kuid(&init_user_ns, current_uid());
 const struct rs_root_cfg *rcfg;
 const struct rs_su_cfg *cfg;
@@ -2417,11 +2426,30 @@ const char __user *upath = (const char __user *)regs->regs[1];
 int mode = (int)regs->regs[2];
 
 if (rs_match_faccessat_target(dfd, upath, is_root)) {
-rv = (mode & 2) ? -EACCES : 0;
 atomic_inc(&hit_su);
+return (mode & 2) ? -EACCES : 0;
 }
 }
 }
+return rv;
+}
+
+static __maybe_unused noinline long rs_hook_sys_faccessat(const struct pt_regs *regs)
+{
+atomic_long_t *inf;
+long rv;
+
+inf = rs_inflight_enter();
+if (unlikely(READ_ONCE(hide_zw) && regs &&
+     rs_zw_might_match_user((const char __user *)regs->regs[1]) &&
+     rs_zw_should_block_user((int)regs->regs[0],
+     (const char __user *)regs->regs[1]))) {
+rs_inflight_exit(inf);
+return -ENOENT;
+}
+rv = orig_sys_fa(regs);
+if (unlikely(rv == -ENOENT && regs))
+rv = rs_fa_su_slow(regs, rv);
 rs_inflight_exit(inf);
 return rv;
 }
@@ -2433,36 +2461,15 @@ long rv;
 
 inf = rs_inflight_enter();
 if (unlikely(READ_ONCE(hide_zw) && regs &&
-		     rs_zw_should_block_user((int)regs->regs[0], (const char __user *)regs->regs[1]))) {
-		rs_inflight_exit(inf);
-		return -ENOENT;
-	}
-	rv = orig_sys_fa2(regs);
-if (rv == -ENOENT && in_task() && current->mm && regs) {
-u32 uid = from_kuid(&init_user_ns, current_uid());
-const struct rs_root_cfg *rcfg;
-const struct rs_su_cfg *cfg;
-bool is_root = (uid == 0);
-bool check = false;
-
-if (is_root) {
-rcfg = rcu_dereference_raw(g_root_cfg);
-check = (rcfg && (rcfg->su_len > 0 || rcfg->rp_len > 0));
-} else {
-cfg = rcu_dereference_raw(g_su_cfg);
-check = rs_uid_in_su_cfg(cfg);
+     rs_zw_might_match_user((const char __user *)regs->regs[1]) &&
+     rs_zw_should_block_user((int)regs->regs[0],
+     (const char __user *)regs->regs[1]))) {
+rs_inflight_exit(inf);
+return -ENOENT;
 }
-if (check) {
-int dfd = (int)regs->regs[0];
-const char __user *upath = (const char __user *)regs->regs[1];
-int mode = (int)regs->regs[2];
-
-if (rs_match_faccessat_target(dfd, upath, is_root)) {
-rv = (mode & 2) ? -EACCES : 0;
-atomic_inc(&hit_su);
-}
-}
-}
+rv = orig_sys_fa2(regs);
+if (unlikely(rv == -ENOENT && regs))
+rv = rs_fa_su_slow(regs, rv);
 rs_inflight_exit(inf);
 return rv;
 }
@@ -2679,7 +2686,7 @@ return false;
 return true;
 }
 
-static bool rs_fill_su_kstat(const char *target, unsigned int kflags, struct kstat *ks)
+static __maybe_unused noinline bool rs_fill_su_kstat(const char *target, unsigned int kflags, struct kstat *ks)
 {
 struct path kp;
 int err;
@@ -2698,46 +2705,21 @@ rs_call_path_put(&kp);
 return err == 0;
 }
 
-static __maybe_unused noinline long rs_hook_sys_newfstatat(const struct pt_regs *regs)
+static __maybe_unused noinline long rs_nfa_su_slow(const struct pt_regs *regs, long rv)
 {
-atomic_long_t *inf;
+void __user *ustat = (void __user *)regs->regs[2];
 int dfd, flags;
 const char __user *upath;
-void __user *ustat;
-long rv;
+u32 uid;
+const char *tgt;
 
-inf = rs_inflight_enter();
-if (!regs || !in_task() || !current->mm) {
-rv = orig_sys_nfa(regs);
-rs_inflight_exit(inf);
+if (likely(!ustat || !rs_su_or_root_may_apply()))
 return rv;
-}
-
 dfd = (int)regs->regs[0];
 upath = (const char __user *)regs->regs[1];
-ustat = (void __user *)regs->regs[2];
 flags = (int)regs->regs[3];
-
-if (unlikely((flags & AT_EMPTY_PATH) && upath)) {
-char c0 = 1;
-
-if (get_user(c0, upath) == 0 && c0 == '\0') {
-rv = orig_sys_nfa(regs);
-rs_inflight_exit(inf);
-return rv;
-}
-}
-
-if (unlikely(READ_ONCE(hide_zw) && rs_zw_should_block_user(dfd, upath))) {
-rs_inflight_exit(inf);
-return -ENOENT;
-}
-
-rv = orig_sys_nfa(regs);
-if (unlikely(rv == -ENOENT && ustat && rs_su_or_root_may_apply())) {
-u32 uid = from_kuid(&init_user_ns, current_uid());
-const char *tgt = rs_resolve_su_rp_target_user(dfd, upath, uid == 0);
-
+uid = from_kuid(&init_user_ns, current_uid());
+tgt = rs_resolve_su_rp_target_user(dfd, upath, uid == 0);
 if (tgt) {
 struct kstat ks;
 struct stat st;
@@ -2763,55 +2745,28 @@ st.st_ctime_nsec = (unsigned long)ks.ctime.tv_nsec;
 if (access_ok(ustat, sizeof(st)) &&
     copy_to_user(ustat, &st, sizeof(st)) == 0) {
 atomic_inc(&hit_su);
-rv = 0;
+return 0;
 }
 }
 }
-}
-rs_inflight_exit(inf);
 return rv;
 }
 
-static __maybe_unused noinline long rs_hook_sys_statx(const struct pt_regs *regs)
+static __maybe_unused noinline long rs_stx_su_slow(const struct pt_regs *regs, long rv)
 {
-atomic_long_t *inf;
+void __user *ustx = (void __user *)regs->regs[4];
 int dfd, flags;
 const char __user *upath;
-void __user *ustx;
-long rv;
+u32 uid;
+const char *tgt;
 
-inf = rs_inflight_enter();
-if (!regs || !in_task() || !current->mm) {
-rv = orig_sys_stx(regs);
-rs_inflight_exit(inf);
+if (likely(!ustx || !rs_su_or_root_may_apply()))
 return rv;
-}
-
 dfd = (int)regs->regs[0];
 upath = (const char __user *)regs->regs[1];
 flags = (int)regs->regs[2];
-ustx = (void __user *)regs->regs[4];
-
-if (unlikely((flags & AT_EMPTY_PATH) && upath)) {
-char c0 = 1;
-
-if (get_user(c0, upath) == 0 && c0 == '\0') {
-rv = orig_sys_stx(regs);
-rs_inflight_exit(inf);
-return rv;
-}
-}
-
-if (unlikely(READ_ONCE(hide_zw) && rs_zw_should_block_user(dfd, upath))) {
-rs_inflight_exit(inf);
-return -ENOENT;
-}
-
-rv = orig_sys_stx(regs);
-if (unlikely(rv == -ENOENT && ustx && rs_su_or_root_may_apply())) {
-u32 uid = from_kuid(&init_user_ns, current_uid());
-const char *tgt = rs_resolve_su_rp_target_user(dfd, upath, uid == 0);
-
+uid = from_kuid(&init_user_ns, current_uid());
+tgt = rs_resolve_su_rp_target_user(dfd, upath, uid == 0);
 if (tgt) {
 struct kstat ks;
 struct statx stx;
@@ -2844,11 +2799,49 @@ stx.stx_dev_minor = MINOR(ks.dev);
 if (access_ok(ustx, sizeof(stx)) &&
     copy_to_user(ustx, &stx, sizeof(stx)) == 0) {
 atomic_inc(&hit_su);
-rv = 0;
+return 0;
 }
 }
 }
+return rv;
 }
+
+static __maybe_unused noinline long rs_hook_sys_newfstatat(const struct pt_regs *regs)
+{
+atomic_long_t *inf;
+long rv;
+
+inf = rs_inflight_enter();
+if (unlikely(READ_ONCE(hide_zw) && regs &&
+     rs_zw_might_match_user((const char __user *)regs->regs[1]) &&
+     rs_zw_should_block_user((int)regs->regs[0],
+     (const char __user *)regs->regs[1]))) {
+rs_inflight_exit(inf);
+return -ENOENT;
+}
+rv = orig_sys_nfa(regs);
+if (unlikely(rv == -ENOENT && regs))
+rv = rs_nfa_su_slow(regs, rv);
+rs_inflight_exit(inf);
+return rv;
+}
+
+static __maybe_unused noinline long rs_hook_sys_statx(const struct pt_regs *regs)
+{
+atomic_long_t *inf;
+long rv;
+
+inf = rs_inflight_enter();
+if (unlikely(READ_ONCE(hide_zw) && regs &&
+     rs_zw_might_match_user((const char __user *)regs->regs[1]) &&
+     rs_zw_should_block_user((int)regs->regs[0],
+     (const char __user *)regs->regs[1]))) {
+rs_inflight_exit(inf);
+return -ENOENT;
+}
+rv = orig_sys_stx(regs);
+if (unlikely(rv == -ENOENT && regs))
+rv = rs_stx_su_slow(regs, rv);
 rs_inflight_exit(inf);
 return rv;
 }
@@ -2867,38 +2860,24 @@ static typeof(put_unused_fd) *rs_cfi_pufd_tbl[1] = { rs_cfi_probe_pufd };
 static typeof(fd_install) *rs_cfi_fdi_tbl[1] = { rs_cfi_probe_fdi };
 #endif
 
-static __maybe_unused noinline long rs_hook_sys_openat(const struct pt_regs *regs)
+static __maybe_unused noinline long rs_open_su_slow(const struct pt_regs *regs, long rv)
 {
-atomic_long_t *inf;
 int dfd, flags;
 const char __user *upath;
 umode_t mode;
-long rv;
+u32 uid;
+const char *tgt;
 
-inf = rs_inflight_enter();
-if (!regs || !in_task() || !current->mm) {
-rv = orig_sys_open(regs);
-rs_inflight_exit(inf);
+if (likely(!rs_su_or_root_may_apply()))
 return rv;
-}
-
+flags = (int)regs->regs[2];
+if (flags & (O_CREAT | O_EXCL | O_WRONLY | O_RDWR))
+return rv;
 dfd = (int)regs->regs[0];
 upath = (const char __user *)regs->regs[1];
-flags = (int)regs->regs[2];
 mode = (umode_t)regs->regs[3];
-
-if (unlikely(READ_ONCE(hide_zw) && rs_zw_should_block_user(dfd, upath))) {
-rs_inflight_exit(inf);
-return -ENOENT;
-}
-
-rv = orig_sys_open(regs);
-if (unlikely(rv == -ENOENT &&
-     !(flags & (O_CREAT | O_EXCL | O_WRONLY | O_RDWR)) &&
-     rs_su_or_root_may_apply())) {
-u32 uid = from_kuid(&init_user_ns, current_uid());
-const char *tgt = rs_resolve_su_rp_target_user(dfd, upath, uid == 0);
-
+uid = from_kuid(&init_user_ns, current_uid());
+tgt = rs_resolve_su_rp_target_user(dfd, upath, uid == 0);
 if (tgt && p_filp_open && p_get_unused_fd_flags && p_fd_install) {
 struct file *f = rs_call_filp_open(tgt, flags & ~O_CREAT, mode);
 
@@ -2908,13 +2887,30 @@ int fd = rs_call_get_unused_fd_flags(flags & O_CLOEXEC);
 if (fd >= 0) {
 rs_call_fd_install((unsigned int)fd, f);
 atomic_inc(&hit_su);
-rv = (long)fd;
-} else {
+return (long)fd;
+}
 rs_call_filp_close(f, NULL);
 }
 }
+return rv;
 }
+
+static __maybe_unused noinline long rs_hook_sys_openat(const struct pt_regs *regs)
+{
+atomic_long_t *inf;
+long rv;
+
+inf = rs_inflight_enter();
+if (unlikely(READ_ONCE(hide_zw) && regs &&
+     rs_zw_might_match_user((const char __user *)regs->regs[1]) &&
+     rs_zw_should_block_user((int)regs->regs[0],
+     (const char __user *)regs->regs[1]))) {
+rs_inflight_exit(inf);
+return -ENOENT;
 }
+rv = orig_sys_open(regs);
+if (unlikely(rv == -ENOENT && regs))
+rv = rs_open_su_slow(regs, rv);
 rs_inflight_exit(inf);
 return rv;
 }
