@@ -25,6 +25,8 @@
 
 #define RZ_MAX_RULES_FILE (512 * 1024)
 #define RZ_MAX_DELTA      2048
+#define RZ_MAX_EXC        1024
+#define RZ_ATTR_SCAN_MAX  4096
 #define RZ_DELTA_HASH_SZ  256
 #define RZ_DELTA_HASH_MSK (RZ_DELTA_HASH_SZ - 1)
 #define RZ_MAX_DELTA_BUF  (128 * 1024)
@@ -119,7 +121,20 @@ u32 clr_auditdeny;
 s16 next;
 };
 
+struct rz_exc_rec {
+	u16 attr_src;
+	u16 attr_tgt;
+	u16 exc_src;
+	u16 exc_tgt;
+	u16 cls_val;
+	u32 exc_allow;
+	u32 exc_aa;
+	u32 exc_ad;
+};
+
 static struct rz_delta_rec *g_delta_recs;
+static struct rz_exc_rec *g_exc_recs;
+static int g_exc_cnt;
 static s16 g_delta_heads[RZ_DELTA_HASH_SZ];
 static int g_delta_cnt;
 static u16 g_rs_core_val;
@@ -136,6 +151,8 @@ g_delta_heads[i] = -1;
 if (!delta_file || !delta_file[0])
 return;
 g_delta_recs = vzalloc(sizeof(*g_delta_recs) * RZ_MAX_DELTA);
+	g_exc_recs = vzalloc(sizeof(*g_exc_recs) * RZ_MAX_EXC);
+	g_exc_cnt = 0;
 }
 
 static void rz_delta_free(void)
@@ -145,6 +162,41 @@ vfree(g_delta_recs);
 g_delta_recs = NULL;
 }
 g_delta_cnt = 0;
+	if (g_exc_recs) {
+		vfree(g_exc_recs);
+		g_exc_recs = NULL;
+	}
+	g_exc_cnt = 0;
+}
+
+static void rz_record_exc(u16 attr_src, u16 attr_tgt, u16 exc_src, u16 exc_tgt,
+			  u16 cls_val, u16 specified, u32 bit)
+{
+	int i;
+	struct rz_exc_rec *er;
+
+	if (!g_exc_recs || !bit)
+		return;
+	for (i = 0; i < g_exc_cnt; i++) {
+		er = &g_exc_recs[i];
+		if (er->attr_src == attr_src && er->attr_tgt == attr_tgt &&
+		    er->exc_src == exc_src && er->exc_tgt == exc_tgt &&
+		    er->cls_val == cls_val)
+			goto set_bit;
+	}
+	if (g_exc_cnt >= RZ_MAX_EXC)
+		return;
+	er = &g_exc_recs[g_exc_cnt++];
+	memset(er, 0, sizeof(*er));
+	er->attr_src = attr_src;
+	er->attr_tgt = attr_tgt;
+	er->exc_src = exc_src;
+	er->exc_tgt = exc_tgt;
+	er->cls_val = cls_val;
+set_bit:
+	if (specified == AVTAB_ALLOWED) er->exc_allow |= bit;
+	else if (specified == AVTAB_AUDITALLOW) er->exc_aa |= bit;
+	else if (specified == AVTAB_AUDITDENY) er->exc_ad |= bit;
 }
 
 static void rz_record_delta(const struct avtab_key *key, u32 delta)
@@ -227,6 +279,29 @@ continue;
 off += scnprintf(out + off, RZ_MAX_DELTA_BUF - off,
  "%s %s %s %x %x %x\n",
  sn, tn, cn, r->add_allow, r->add_auditallow, r->clr_auditdeny);
+}
+
+for (i = 0; g_exc_recs && i < g_exc_cnt && off + 256 < RZ_MAX_DELTA_BUF; i++) {
+	const struct rz_exc_rec *er = &g_exc_recs[i];
+	const char *asn, *atn, *esn, *etn, *cn;
+
+	if (er->attr_src == 0 || er->attr_src > db->p_types.nprim ||
+	    er->attr_tgt == 0 || er->attr_tgt > db->p_types.nprim ||
+	    er->exc_src == 0 || er->exc_src > db->p_types.nprim ||
+	    er->exc_tgt == 0 || er->exc_tgt > db->p_types.nprim ||
+	    er->cls_val == 0 || er->cls_val > db->p_classes.nprim)
+		continue;
+	asn = db->sym_val_to_name[SYM_TYPES][er->attr_src - 1];
+	atn = db->sym_val_to_name[SYM_TYPES][er->attr_tgt - 1];
+	esn = db->sym_val_to_name[SYM_TYPES][er->exc_src - 1];
+	etn = db->sym_val_to_name[SYM_TYPES][er->exc_tgt - 1];
+	cn = db->sym_val_to_name[SYM_CLASSES][er->cls_val - 1];
+	if (!asn || !atn || !esn || !etn || !cn)
+		continue;
+	off += scnprintf(out + off, RZ_MAX_DELTA_BUF - off,
+			 "X %s %s %s %s %s %x %x %x\n",
+			 asn, atn, cn, esn, etn,
+			 er->exc_allow, er->exc_aa, er->exc_ad);
 }
 
 f = rz_call_filp_open(delta_file, O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -658,6 +733,179 @@ acc |= READ_ONCE(n->datum.u.data);
 return acc;
 }
 
+static u32 rz_count_attr_members(struct policydb *db, const struct type_datum *td)
+{
+	struct ebitmap *map;
+	struct ebitmap_node *n;
+	unsigned int i;
+	u32 cnt = 0;
+
+	if (!td->attribute)
+		return 1;
+	if (td->value == 0 || td->value > db->p_types.nprim)
+		return 0;
+	map = &db->type_attr_map_array[td->value - 1];
+	for (n = map->node; n; n = n->next) {
+		for (i = 0; i < EBITMAP_SIZE; i++) {
+			u32 idx = n->startbit + i;
+
+			if (!ebitmap_node_get_bit(n, idx))
+				continue;
+			if (idx >= db->p_types.nprim || !db->type_val_to_struct[idx])
+				continue;
+			if (!db->type_val_to_struct[idx]->attribute)
+				cnt++;
+		}
+	}
+	return cnt;
+}
+
+struct rz_pair {
+	u16 sv;
+	u16 tv;
+};
+
+static bool rz_try_record_attr_delta(struct policydb *db,
+				     const struct type_datum *st,
+				     const struct type_datum *tt,
+				     u16 cls_val, u16 specified,
+				     u32 bit, bool clear_bit)
+{
+	u32 sc, tc, chg_cnt = 0, unchg_cnt = 0, k;
+	struct ebitmap *smap = NULL, *tmap = NULL;
+	struct ebitmap_node *sn = NULL, *tn;
+	unsigned int si = 0, ti;
+	struct rz_pair *chg_buf = NULL, *unchg_buf = NULL;
+	bool chg_ovf = false, unchg_ovf = false, handled = false;
+	const u32 cap = 256;
+
+	if (!g_delta_recs || !bit)
+		return false;
+	if (st->value == g_rs_core_val || st->value == g_zygisk_file_val ||
+	    tt->value == g_rs_core_val || tt->value == g_zygisk_file_val)
+		return true;
+	if (specified != AVTAB_ALLOWED &&
+	    specified != AVTAB_AUDITALLOW &&
+	    specified != AVTAB_AUDITDENY)
+		return true;
+
+	sc = rz_count_attr_members(db, st);
+	tc = rz_count_attr_members(db, tt);
+	if (sc == 0 || tc == 0 || (u64)sc * (u64)tc > RZ_ATTR_SCAN_MAX)
+		return false;
+
+	chg_buf = kvmalloc(sizeof(*chg_buf) * cap, GFP_KERNEL);
+	unchg_buf = kvmalloc(sizeof(*unchg_buf) * cap, GFP_KERNEL);
+	if (!chg_buf || !unchg_buf)
+		goto out;
+
+	if (st->attribute)
+		smap = &db->type_attr_map_array[st->value - 1];
+	if (tt->attribute)
+		tmap = &db->type_attr_map_array[tt->value - 1];
+	if (smap && !smap->node) {
+		handled = true;
+		goto out;
+	}
+
+	for (sn = smap ? smap->node : NULL; ; sn = sn ? sn->next : NULL) {
+		for (si = 0; si < (smap ? EBITMAP_SIZE : 1); si++) {
+			u16 sv;
+
+			if (smap) {
+				u32 sidx = sn->startbit + si;
+
+				if (!ebitmap_node_get_bit(sn, sidx) ||
+				    sidx >= db->p_types.nprim ||
+				    !db->type_val_to_struct[sidx] ||
+				    db->type_val_to_struct[sidx]->attribute)
+					continue;
+				sv = (u16)(sidx + 1);
+			} else {
+				sv = (u16)st->value;
+			}
+
+			if (tmap) {
+				for (tn = tmap->node; tn; tn = tn->next) {
+					for (ti = 0; ti < EBITMAP_SIZE; ti++) {
+						u32 tidx = tn->startbit + ti;
+						u16 tv;
+						u32 eff, d;
+
+						if (!ebitmap_node_get_bit(tn, tidx) ||
+						    tidx >= db->p_types.nprim ||
+						    !db->type_val_to_struct[tidx] ||
+						    db->type_val_to_struct[tidx]->attribute)
+							continue;
+						tv = (u16)(tidx + 1);
+						eff = rz_effective_av_mask(db, sv, tv, cls_val, specified);
+						d = clear_bit ? (eff & bit) : (~eff & bit);
+						if (d) {
+							if (chg_cnt < cap) { chg_buf[chg_cnt].sv = sv; chg_buf[chg_cnt].tv = tv; }
+							else chg_ovf = true;
+							chg_cnt++;
+						} else {
+							if (unchg_cnt < cap) { unchg_buf[unchg_cnt].sv = sv; unchg_buf[unchg_cnt].tv = tv; }
+							else unchg_ovf = true;
+							unchg_cnt++;
+						}
+					}
+				}
+			} else {
+				u16 tv = (u16)tt->value;
+				u32 eff = rz_effective_av_mask(db, sv, tv, cls_val, specified);
+				u32 d = clear_bit ? (eff & bit) : (~eff & bit);
+
+				if (d) {
+					if (chg_cnt < cap) { chg_buf[chg_cnt].sv = sv; chg_buf[chg_cnt].tv = tv; }
+					else chg_ovf = true;
+					chg_cnt++;
+				} else {
+					if (unchg_cnt < cap) { unchg_buf[unchg_cnt].sv = sv; unchg_buf[unchg_cnt].tv = tv; }
+					else unchg_ovf = true;
+					unchg_cnt++;
+				}
+			}
+		}
+		if (!smap || !sn->next)
+			break;
+	}
+
+	if (chg_cnt == 0) {
+		handled = true;
+		goto out;
+	}
+	if (!chg_ovf && chg_cnt <= unchg_cnt && (u32)g_delta_cnt + chg_cnt <= RZ_MAX_DELTA) {
+		for (k = 0; k < chg_cnt; k++) {
+			struct avtab_key dk = {
+				.source_type = chg_buf[k].sv,
+				.target_type = chg_buf[k].tv,
+				.target_class = cls_val,
+				.specified = specified,
+			};
+			rz_record_delta(&dk, bit);
+		}
+		handled = true;
+	} else if (!unchg_ovf && g_exc_recs && (u32)g_exc_cnt + unchg_cnt <= RZ_MAX_EXC) {
+		struct avtab_key ak = {
+			.source_type = (u16)st->value,
+			.target_type = (u16)tt->value,
+			.target_class = cls_val,
+			.specified = specified,
+		};
+		rz_record_delta(&ak, bit);
+		for (k = 0; k < unchg_cnt; k++)
+			rz_record_exc((u16)st->value, (u16)tt->value,
+				      unchg_buf[k].sv, unchg_buf[k].tv,
+				      cls_val, specified, bit);
+		handled = true;
+	}
+out:
+	kvfree(chg_buf);
+	kvfree(unchg_buf);
+	return handled;
+}
+
 static int rz_add_av_rule(struct policydb *db, const char *src,
   const char *tgt, const char *cls, const char *perm,
   u16 specified, bool clear_bit)
@@ -722,20 +970,32 @@ key.specified = specified;
 	if (node) {
 		u32 cur_val = READ_ONCE(node->datum.u.data);
 		u32 nxt_val = clear_bit ? (cur_val & ~bit) : (cur_val | bit);
+		bool expanded = false;
+
 		if (!both_concrete)
 			real_delta = clear_bit ? (cur_val & bit) : (~cur_val & bit);
+		if (!both_concrete && real_delta)
+			expanded = rz_try_record_attr_delta(db, st, tt, key.target_class,
+							    key.specified, real_delta, clear_bit);
 		WRITE_ONCE(node->datum.u.data, nxt_val);
-		if (real_delta)
+		if (real_delta && !expanded)
 			rz_record_delta(&key, real_delta);
 		return 1;
 	}
 
-	ret = rz_avtab_insert_ordered(db, &key, clear_bit ? ~bit : bit);
-	if (ret == -EFAULT)
-		pr_err("rz_sepolicy: SELF-CHECK FAILED for %s -> %s:%s\n", src, tgt, cls);
-	else if (ret > 0 && real_delta)
-		rz_record_delta(&key, real_delta);
-	return ret;
+	{
+		bool expanded = false;
+
+		if (!both_concrete && real_delta)
+			expanded = rz_try_record_attr_delta(db, st, tt, key.target_class,
+							    key.specified, real_delta, clear_bit);
+		ret = rz_avtab_insert_ordered(db, &key, clear_bit ? ~bit : bit);
+		if (ret == -EFAULT)
+			pr_err("rz_sepolicy: SELF-CHECK FAILED for %s -> %s:%s\n", src, tgt, cls);
+		else if (ret > 0 && real_delta && !expanded)
+			rz_record_delta(&key, real_delta);
+		return ret;
+	}
 }
 }
 
