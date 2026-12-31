@@ -25,6 +25,7 @@ SU_DIR_FILE="$SU_STATE/dir_name"
 SU_SOCK_FILE="$SU_STATE/sock_name"
 SU_PID_FILE="$SU_STATE/rs_sud.pid"
 D2O_DIR_FILE="$SU_STATE/d2o_dir"
+VFS_STAGE_DIR_FILE="$SU_STATE/vfs_dir"
 SELF_UID_FILE="$SU_STATE/self.uid"
 HIDE_ZW_FILE="$SU_STATE/hide_zw"
 HIDE_UIDS_FILE="$SU_STATE/hide_uids"
@@ -325,6 +326,14 @@ run_in_core() {
     (print -rn -- 'u:r:rs_core:s0' > /proc/self/attr/current 2>/dev/null && exec "$@")
   else
     "$@"
+  fi
+}
+
+run_mod_sh() {
+  if [ -x "$PAYLOAD/bin/busybox" ]; then
+    ASH_STANDALONE=0 run_in_core "$PAYLOAD/bin/busybox" sh "$@"
+  else
+    run_in_core /system/bin/sh "$@"
   fi
 }
 
@@ -665,6 +674,39 @@ UZSHIM
   chmod 0755 "$PAYLOAD/shims/unzip"
   rm -f "$PAYLOAD/shims/su"
   [ -x "$PAYLOAD/bin/rs_su" ] && ln -sf "$PAYLOAD/bin/rs_su" "$PAYLOAD/shims/su"
+  rm -f "$PAYLOAD/shims/busybox"
+  if [ -x "$PAYLOAD/bin/busybox" ]; then
+    printf '#!/system/bin/sh\nREAL_BB="%s/bin/busybox"\n' "$PAYLOAD" > "$PAYLOAD/shims/busybox"
+    cat >> "$PAYLOAD/shims/busybox" <<'BBSHIM'
+case "${1:-}" in
+  chcon)
+    shift
+    _ref=""; _opts=""
+    _n=$#; _i=0
+    while [ "$_i" -lt "$_n" ]; do
+      _a="$1"; shift
+      case "$_a" in
+        --reference=*) _ref="${_a#--reference=}" ;;
+        --reference) _ref="${1:-}"; [ $# -gt 0 ] && { shift; _i=$((_i + 1)); } ;;
+        -h|-R|-f|-v|-hR|-Rh) _opts="$_opts $_a" ;;
+        *) set -- "$@" "$_a" ;;
+      esac
+      _i=$((_i + 1))
+    done
+    if [ -n "$_ref" ]; then
+      _ctx=$(/system/bin/stat -c '%C' "$_ref" 2>/dev/null)
+      [ -n "$_ctx" ] || _ctx=$(/system/bin/ls -dZ "$_ref" 2>/dev/null | awk '{print $1}')
+      [ -n "$_ctx" ] && [ "$_ctx" != "?" ] || exit 1
+      exec /system/bin/chcon $_opts "$_ctx" "$@"
+    fi
+    exec /system/bin/chcon $_opts "$@"
+    ;;
+  chown) shift; exec /system/bin/chown "$@" ;;
+  *) exec "$REAL_BB" "$@" ;;
+esac
+BBSHIM
+    chmod 0755 "$PAYLOAD/shims/busybox"
+  fi
   if [ -x "$PAYLOAD/bin/busybox" ]; then
     for app in $("$PAYLOAD/bin/busybox" --list 2>/dev/null); do
       case "$app" in sh|ash|unshare|resetprop|su|mount|umount|chcon|runcon|setprop|getprop|unzip|getevent) continue ;; esac
@@ -967,16 +1009,69 @@ emit_module_remove_rules() {
   done
 }
 
+cleanup_vfs_stage() {
+  if [ -f "$VFS_STAGE_DIR_FILE" ]; then
+    _vd=$(cat "$VFS_STAGE_DIR_FILE" 2>/dev/null | tr -cd 'A-Za-z0-9')
+    [ -n "$_vd" ] && rm -rf "/data/$_vd"
+    rm -f "$VFS_STAGE_DIR_FILE"
+  fi
+}
+
+stage_vfs_file() {
+  _sf="$1"; _srel="$2"
+  [ -f "$_sf" ] && [ -n "$_srel" ] || return 1
+  mkdir -p "$SU_STATE" 2>/dev/null || return 1
+  chmod 0700 "$SU_STATE" 2>/dev/null || true
+  _vd=$(cat "$VFS_STAGE_DIR_FILE" 2>/dev/null | tr -cd 'A-Za-z0-9')
+  if [ "${#_vd}" -lt 8 ]; then
+    _vd=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \r\n')
+    [ "${#_vd}" -ge 8 ] || _vd="b8d4f1a27c3e9056"
+    printf '%s' "$_vd" > "$VFS_STAGE_DIR_FILE"
+    chmod 0600 "$VFS_STAGE_DIR_FILE" 2>/dev/null || true
+  fi
+  _vroot="/data/$_vd"
+  _sdst="${_vroot}${_srel}"
+  _sdir=$(dirname "$_sdst")
+  mkdir -p "$_sdir" 2>/dev/null || return 1
+  _cur="$_sdir"
+  while :; do
+    chown 0:0 "$_cur" 2>/dev/null || true
+    chmod 0711 "$_cur" 2>/dev/null || true
+    chcon u:object_r:system_file:s0 "$_cur" 2>/dev/null || true
+    [ "$_cur" = "$_vroot" ] && break
+    _next=$(dirname "$_cur")
+    [ "$_next" = "$_cur" ] || [ "$_next" = "/" ] && break
+    _cur="$_next"
+  done
+  _ctx="u:object_r:system_file:s0"
+  _mode="0644"
+  case "$_srel" in
+    *.so) _ctx="u:object_r:system_lib_file:s0"; _mode="0644" ;;
+    */bin/*|*/xbin/*|*.sh) _mode="0755" ;;
+    *) [ -x "$_sf" ] && _mode="0755" ;;
+  esac
+  atomic_cp_if_changed "$_sf" "$_sdst" "$_mode" "$_ctx" >/dev/null 2>&1 || return 1
+  chown 0:0 "$_sdst" 2>/dev/null || true
+  chmod "$_mode" "$_sdst" 2>/dev/null || true
+  chcon "$_ctx" "$_sdst" 2>/dev/null || true
+  printf '%s' "$_sdst"
+  return 0
+}
+
 emit_vfs_file_rule() {
   _f="$1"; _rel="$2"
   [ "$(basename "$_f")" = ".replace" ] && return 0
   label_module_sysfile "$_f" "$_rel"
-  printf '%s\t%s\n' "$_rel" "$_f" >> "$VFS_RULES"
+  _dst="$_f"
+  if _st=$(stage_vfs_file "$_f" "$_rel"); then
+    _dst="$_st"
+  fi
+  printf '%s\t%s\n' "$_rel" "$_dst" >> "$VFS_RULES"
   case "$_rel" in
     /system/product/*|/system/vendor/*|/system/system_ext/*|/system/odm/*)
-      printf '/%s\t%s\n' "${_rel#/system/}" "$_f" >> "$VFS_RULES" ;;
+      printf '/%s\t%s\n' "${_rel#/system/}" "$_dst" >> "$VFS_RULES" ;;
     /product/*|/vendor/*|/system_ext/*|/odm/*)
-      printf '/system%s\t%s\n' "$_rel" "$_f" >> "$VFS_RULES" ;;
+      printf '/system%s\t%s\n' "$_rel" "$_dst" >> "$VFS_RULES" ;;
   esac
 }
 
@@ -1495,6 +1590,7 @@ apply_vfs_if_needed() {
     fi
     rm -f "$VFS_HASH_FILE" "$VFS_STATE_FILE" "$PAYLOAD/.vfs_mode"
     cleanup_vector_dex2oat
+    cleanup_vfs_stage
     trace_log "[INFO] skip_vfs=1: skipping rs_vfs.ko" sync
     return 0
   fi
@@ -1502,6 +1598,7 @@ apply_vfs_if_needed() {
   : > "$VFS_RULES"
   case "$vmode" in
     overlay)
+      cleanup_vfs_stage
       apply_overlay_all
       ;;
     both)
@@ -1881,6 +1978,7 @@ case "$CMD" in
       rmmod rs_vfs 2>/dev/null || echo "WARN: rmmod rs_vfs 失败" >&2
     fi
     cleanup_vector_dex2oat
+    cleanup_vfs_stage
     rm -rf "$RS_BIN_DIR" /data/adb/.rs_bin
     rm -f "$VFS_HASH_FILE" "$VFS_STATE_FILE" "$PAYLOAD/.vfs_mode"
     trace_log "[OK] cmd=stop done" sync
@@ -2185,7 +2283,7 @@ case "$CMD" in
         [ -f "$d/disable" ] && continue
         if [ -f "$d/post-fs-data.sh" ]; then
           echo "[$(date)] post-fs-data.sh: $id" >> "$REBOOT_LOG"
-          (cd "$d" && MODDIR="$d" PATH="$RS_BIN_DIR:$PAYLOAD/shims:$PATH" run_in_core /system/bin/sh "$d/post-fs-data.sh") >> "$PAYLOAD/svc_${id}.log" 2>&1 || true
+          (cd "$d" && MODDIR="$d" PATH="$RS_BIN_DIR:$PAYLOAD/shims:$PATH" run_mod_sh "$d/post-fs-data.sh") >> "$PAYLOAD/svc_${id}.log" 2>&1 || true
         fi
       done
       if [ -x "$PAYLOAD/shims/resetprop" ]; then
@@ -2448,7 +2546,13 @@ if [ "$AUTO_SCRIPTS" = "1" ]; then
     if [ -f "$d/service.sh" ]; then
       echo "[$(date)] service.sh: $id" >> "$LOG"
       : > "$PAYLOAD/svc_${id}.log"
-      if can_run_in_core; then
+      if [ -x "$PAYLOAD/bin/busybox" ]; then
+        if can_run_in_core; then
+          (cd "$d" && ASH_STANDALONE=0 MODDIR="$d" setsid /system/bin/runcon u:r:rs_core:s0 "$PAYLOAD/bin/busybox" sh "$d/service.sh" </dev/null >>"$PAYLOAD/svc_${id}.log" 2>&1 &)
+        else
+          (cd "$d" && ASH_STANDALONE=0 MODDIR="$d" setsid "$PAYLOAD/bin/busybox" sh "$d/service.sh" </dev/null >>"$PAYLOAD/svc_${id}.log" 2>&1 &)
+        fi
+      elif can_run_in_core; then
         (cd "$d" && MODDIR="$d" setsid /system/bin/runcon u:r:rs_core:s0 /system/bin/sh "$d/service.sh" </dev/null >>"$PAYLOAD/svc_${id}.log" 2>&1 &)
       else
         (cd "$d" && MODDIR="$d" setsid /system/bin/sh "$d/service.sh" </dev/null >>"$PAYLOAD/svc_${id}.log" 2>&1 &)
@@ -2604,7 +2708,7 @@ export API="$API_NUM" ARCH="arm64" IS64BIT=true
 export MODID="$ID" NVBASE="/data/adb"
 export MODPATH="$STAGE" TMPDIR="$CUST_TMP"
 export ZIPFILE="$PAYLOAD/dummy.zip" UNPACK_DIR="$UNPACK" OUTFD=1
-export REPLACE="" REMOVE=""
+export REPLACE="" REMOVE="" ASH_STANDALONE=0
 RS_PAYLOAD_DIR="$PAYLOAD"
 ENVEOF
 
@@ -2679,7 +2783,7 @@ exit "$_cust_rc"
 RCUST
       chmod 0755 "$CUST_TMP/run_cust.sh"
 
-      run_in_core /system/bin/sh "$CUST_TMP/run_cust.sh" "$CUST_TMP/env.sh" 2>&1
+      run_mod_sh "$CUST_TMP/run_cust.sh" "$CUST_TMP/env.sh" 2>&1
       CUST_RC=$?
       rm -rf "$CUST_TMP" "$UNPACK" "$PAYLOAD/install.pid"
       [ "$CUST_RC" -eq 0 ] || { echo "ERR: customize.sh 失败 (rc=$CUST_RC)"; rm -rf "$STAGE"; exit 6; }
@@ -2715,12 +2819,12 @@ RCUST
 
   uninstall_module)
     ID="$ARG2"; valid_mod_id "$ID" || exit 1; DEST="$MODROOT/$ID"; [ -d "$DEST" ] || exit 2
-    [ -f "$DEST/uninstall.sh" ] && (cd "$DEST" && sh "$DEST/uninstall.sh") 2>&1 || true
+    [ -f "$DEST/uninstall.sh" ] && (cd "$DEST" && run_mod_sh "$DEST/uninstall.sh") 2>&1 || true
     rm -rf "$DEST" "$PAYLOAD/svc_${ID}.log"; echo "OK: 已卸载 $ID" ;;
 
   run_action)
     ID="$ARG2"; valid_mod_id "$ID" || exit 1; DEST="$MODROOT/$ID"; [ -f "$DEST/action.sh" ] || exit 2
-    install_shims; export PATH="$PAYLOAD/shims:$PATH"; cd "$DEST" && run_in_core /system/bin/sh "$DEST/action.sh" 2>&1 ;;
+    install_shims; export PATH="$PAYLOAD/shims:$PATH"; cd "$DEST" && run_mod_sh "$DEST/action.sh" 2>&1 ;;
 
   run_mod_scripts)
     escape_cgroup "$$"
@@ -2728,11 +2832,17 @@ RCUST
     for d in "$MODROOT"/*; do
       [ -d "$d" ] || continue; id=$(basename "$d"); case "$id" in .*|rezygisk|zygisksu) continue ;; esac
       [ "$TARGET" != "all" ] && [ "$id" != "$TARGET" ] && continue; [ -f "$d/disable" ] && continue
-      if [ -f "$d/post-fs-data.sh" ]; then echo "=== [$id] post-fs-data.sh ==="; (cd "$d" && MODDIR="$d" run_in_core /system/bin/sh "$d/post-fs-data.sh") 2>&1 || true; RAN=$((RAN + 1)); fi
+      if [ -f "$d/post-fs-data.sh" ]; then echo "=== [$id] post-fs-data.sh ==="; (cd "$d" && MODDIR="$d" run_mod_sh "$d/post-fs-data.sh") 2>&1 || true; RAN=$((RAN + 1)); fi
       if [ -f "$d/service.sh" ]; then
         echo "=== [$id] service.sh ==="
         : > "$PAYLOAD/svc_${id}.log"
-        if can_run_in_core; then
+        if [ -x "$PAYLOAD/bin/busybox" ]; then
+          if can_run_in_core; then
+            (cd "$d" && ASH_STANDALONE=0 MODDIR="$d" setsid /system/bin/runcon u:r:rs_core:s0 "$PAYLOAD/bin/busybox" sh "$d/service.sh" </dev/null >>"$PAYLOAD/svc_${id}.log" 2>&1 &)
+          else
+            (cd "$d" && ASH_STANDALONE=0 MODDIR="$d" setsid "$PAYLOAD/bin/busybox" sh "$d/service.sh" </dev/null >>"$PAYLOAD/svc_${id}.log" 2>&1 &)
+          fi
+        elif can_run_in_core; then
           (cd "$d" && MODDIR="$d" setsid /system/bin/runcon u:r:rs_core:s0 /system/bin/sh "$d/service.sh" </dev/null >>"$PAYLOAD/svc_${id}.log" 2>&1 &)
         else
           (cd "$d" && MODDIR="$d" setsid /system/bin/sh "$d/service.sh" </dev/null >>"$PAYLOAD/svc_${id}.log" 2>&1 &)

@@ -43,6 +43,12 @@
 #ifndef __NR_openat2
 #define __NR_openat2 437
 #endif
+#ifndef __NR_statfs
+#define __NR_statfs 43
+#endif
+#ifndef __NR_fstatfs
+#define __NR_fstatfs 44
+#endif
 #include <linux/string.h>
 #include <linux/err.h>
 #include <linux/ptrace.h>
@@ -556,6 +562,8 @@ static bool sct_stx_active;
 static bool sct_fstat_active;
 static bool sct_open_active;
 static bool sct_open2_active;
+static bool sct_sfs_active;
+static bool sct_fsfs_active;
 static bool mnt_ops_active;
 static bool g_prio_fast_gp;
 static bool g_prio_fast_sp;
@@ -567,7 +575,8 @@ static bool g_prio_fast_io;
 #define RS_SCT_IO    (1U << 4)
 #define RS_SCT_STAT  (1U << 5)
 #define RS_SCT_OPEN  (1U << 6)
-#define RS_SCT_ALL   0x7fU
+#define RS_SCT_STATFS (1U << 7)
+#define RS_SCT_ALL   0xffU
 static unsigned int sct_mask = RS_SCT_ALL;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 typedef long (*rs_syscall_fn)(const struct pt_regs *);
@@ -599,6 +608,10 @@ static rs_syscall_fn *g_sct_open_slot;
 static rs_syscall_fn orig_sys_open;
 static rs_syscall_fn *g_sct_open2_slot;
 static rs_syscall_fn orig_sys_open2;
+static rs_syscall_fn *g_sct_sfs_slot;
+static rs_syscall_fn orig_sys_sfs;
+static rs_syscall_fn *g_sct_fsfs_slot;
+static rs_syscall_fn orig_sys_fsfs;
 typedef int (*rs_seq_show_fn)(struct seq_file *m, void *v);
 static rs_seq_show_fn *g_mounts_show_slot;
 static rs_seq_show_fn orig_m_show;
@@ -1633,6 +1646,27 @@ out:
 	return hit;
 }
 
+static __maybe_unused noinline bool rs_zw_scan_long_tail_ascii(const char __user *upath,
+							       size_t start_off)
+{
+	char chunk[256];
+	size_t off = start_off;
+
+	while (off < PATH_MAX) {
+		size_t want = min_t(size_t, sizeof(chunk) - 1, PATH_MAX - off);
+		long n = strncpy_from_user(chunk, upath + off, want);
+
+		if (n <= 0)
+			return false;
+		if (rs_buf_has_high_byte(chunk, (size_t)n))
+			return true;
+		if ((size_t)n < want)
+			return false;
+		off += (size_t)n;
+	}
+	return false;
+}
+
 static __maybe_unused noinline bool rs_zw_should_block_user(int dfd, const char __user *upath)
 {
 	char raw[RS_VFS_MAX_PATH];
@@ -1647,8 +1681,12 @@ static __maybe_unused noinline bool rs_zw_should_block_user(int dfd, const char 
 	copied = strncpy_from_user(raw, upath, sizeof(raw) - 1);
 	if (unlikely(copied <= 0))
 		return false;
-	if (unlikely(copied >= (long)sizeof(raw) - 1))
+	if (unlikely(copied >= (long)sizeof(raw) - 1)) {
+		if (likely(!rs_buf_has_high_byte(raw, (size_t)copied) &&
+			   !rs_zw_scan_long_tail_ascii(upath, (size_t)copied)))
+			return false;
 		return rs_zw_block_long_user(dfd, upath);
+	}
 	if (likely(!rs_buf_has_high_byte(raw, (size_t)copied)))
 		return false;
 	raw[copied] = '\0';
@@ -1798,43 +1836,106 @@ return rcfg && ((rcfg->su_len > 0 && rs_is_su_path(norm)) ||
 return rs_is_su_path(norm);
 }
 
-static __maybe_unused noinline const char *rs_resolve_su_rp_target_user(int dfd, const char __user *upath,
-       bool is_root)
+static inline const char *rs_pick_su_rp_target(const char *norm, bool is_root)
 {
-char raw[RS_VFS_MAX_PATH];
-char norm[RS_VFS_MAX_PATH];
-const struct rs_root_cfg *rcfg;
-const struct rs_su_cfg *cfg;
-long copied;
-size_t nlen;
+	if (is_root) {
+		const struct rs_root_cfg *rcfg = rcu_dereference_raw(g_root_cfg);
 
-if (!upath)
-return NULL;
-copied = strncpy_from_user(raw, upath, sizeof(raw) - 1);
-if (copied <= 0)
-return NULL;
-raw[copied < (long)sizeof(raw) ? copied : (long)sizeof(raw) - 1] = '\0';
-if (raw[0] != '/' && !rs_rel_may_be_su_or_rp(raw))
-return NULL;
+		if (!rcfg)
+			return NULL;
+		if (rcfg->su_len > 0 && rs_is_su_path(norm))
+			return rcfg->su_path;
+		if (rcfg->rp_len > 0 && rs_is_rp_path(norm))
+			return rcfg->rp_path;
+		return NULL;
+	}
+	{
+		const struct rs_su_cfg *cfg = rcu_dereference_raw(g_su_cfg);
 
-nlen = rs_resolve_fn_norm(dfd, raw, norm, sizeof(norm));
-if (nlen == 0)
-return NULL;
-
-if (is_root) {
-rcfg = rcu_dereference_raw(g_root_cfg);
-if (!rcfg)
-return NULL;
-if (rcfg->su_len > 0 && rs_is_su_path(norm))
-return rcfg->su_path;
-if (rcfg->rp_len > 0 && rs_is_rp_path(norm))
-return rcfg->rp_path;
-return NULL;
+		if (rs_uid_in_su_cfg(cfg) && rs_is_su_path(norm))
+			return cfg->target;
+	}
+	return NULL;
 }
-cfg = rcu_dereference_raw(g_su_cfg);
-if (rs_uid_in_su_cfg(cfg) && rs_is_su_path(norm))
-return cfg->target;
-return NULL;
+
+static __maybe_unused noinline const char *rs_resolve_su_rp_target_long_user(int dfd,
+									     const char __user *upath,
+									     bool is_root)
+{
+	char *lbuf, *full = NULL;
+	char dir_buf[RS_VFS_MAX_PATH];
+	char norm[RS_VFS_MAX_PATH];
+	const char *ret = NULL;
+	long copied;
+	size_t nlen;
+
+	lbuf = kvmalloc(PATH_MAX, GFP_KERNEL);
+	if (!lbuf)
+		return NULL;
+	copied = strncpy_from_user(lbuf, upath, PATH_MAX - 1);
+	if (copied <= 0)
+		goto out;
+	if (copied >= PATH_MAX)
+		copied = PATH_MAX - 1;
+	lbuf[copied] = '\0';
+	if (lbuf[0] != '/' &&
+	    !strnstr(lbuf, "su", (size_t)copied) &&
+	    !strnstr(lbuf, "resetprop", (size_t)copied))
+		goto out;
+
+	if (lbuf[0] == '/') {
+		nlen = rs_normalize_abs_path(lbuf, norm, sizeof(norm));
+	} else {
+		const char *dir = rs_resolve_dfd_dir(dfd, dir_buf, sizeof(dir_buf));
+		size_t dlen;
+
+		if (!dir)
+			goto out;
+		dlen = strnlen(dir, sizeof(dir_buf));
+		if (dlen == 0 || dlen + 1 + (size_t)copied >= PATH_MAX)
+			goto out;
+		full = kvmalloc(PATH_MAX, GFP_KERNEL);
+		if (!full)
+			goto out;
+		memcpy(full, dir, dlen);
+		if (dlen == 1 && dir[0] == '/') {
+			memcpy(full + 1, lbuf, (size_t)copied + 1);
+		} else {
+			full[dlen] = '/';
+			memcpy(full + dlen + 1, lbuf, (size_t)copied + 1);
+		}
+		nlen = rs_normalize_abs_path(full, norm, sizeof(norm));
+	}
+	if (nlen > 0)
+		ret = rs_pick_su_rp_target(norm, is_root);
+out:
+	kvfree(full);
+	kvfree(lbuf);
+	return ret;
+}
+
+static __maybe_unused noinline const char *rs_resolve_su_rp_target_user(int dfd, const char __user *upath,
+									bool is_root)
+{
+	char raw[RS_VFS_MAX_PATH];
+	char norm[RS_VFS_MAX_PATH];
+	long copied;
+	size_t nlen;
+
+	if (!upath)
+		return NULL;
+	copied = strncpy_from_user(raw, upath, sizeof(raw) - 1);
+	if (copied <= 0)
+		return NULL;
+	if (unlikely(copied >= (long)sizeof(raw) - 1))
+		return rs_resolve_su_rp_target_long_user(dfd, upath, is_root);
+	raw[copied] = '\0';
+	if (raw[0] != '/' && !rs_rel_may_be_su_or_rp(raw))
+		return NULL;
+	nlen = rs_resolve_fn_norm(dfd, raw, norm, sizeof(norm));
+	if (nlen == 0)
+		return NULL;
+	return rs_pick_su_rp_target(norm, is_root);
 }
 
 static int rp_fa_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -3535,23 +3636,24 @@ static bool rs_install_one_sct(rs_syscall_fn *sct, int nr, const char *sym,
 	return true;
 }
 
-static __maybe_unused noinline bool rs_fill_su_kstat(const char *target, unsigned int kflags, struct kstat *ks)
+static __maybe_unused noinline int rs_fill_su_kstat(const char *target, unsigned int kflags, struct kstat *ks)
 {
-struct path kp;
-int err;
+	struct path kp;
+	int err;
 
-if (!target || target[0] != '/')
-return false;
-if (!p_kern_path || !p_path_put || !p_vfs_getattr_nosec) {
-if (rs_resolve_fs_syms() < 0 || !p_kern_path || !p_path_put || !p_vfs_getattr_nosec)
-return false;
-}
-if (rs_call_kern_path(target, kflags, &kp) != 0)
-return false;
-err = rs_call_vfs_getattr_nosec(&kp, ks, STATX_BASIC_STATS | STATX_BTIME,
-AT_STATX_SYNC_AS_STAT);
-rs_call_path_put(&kp);
-return err == 0;
+	if (!target || target[0] != '/')
+		return -ENOENT;
+	if (!p_kern_path || !p_path_put || !p_vfs_getattr_nosec) {
+		if (rs_resolve_fs_syms() < 0 || !p_kern_path || !p_path_put || !p_vfs_getattr_nosec)
+			return -ENOENT;
+	}
+	err = rs_call_kern_path(target, kflags, &kp);
+	if (err != 0)
+		return err;
+	err = rs_call_vfs_getattr_nosec(&kp, ks, STATX_BASIC_STATS | STATX_BTIME,
+					AT_STATX_SYNC_AS_STAT);
+	rs_call_path_put(&kp);
+	return err;
 }
 
 static __maybe_unused noinline long rs_nfa_su_slow(const struct pt_regs *regs, long rv)
@@ -3573,7 +3675,7 @@ if (tgt) {
 struct kstat ks;
 struct stat st;
 
-if (rs_fill_su_kstat(tgt, (flags & AT_SYMLINK_NOFOLLOW) ? 0 : LOOKUP_FOLLOW, &ks)) {
+if (rs_fill_su_kstat(tgt, (flags & AT_SYMLINK_NOFOLLOW) ? 0 : LOOKUP_FOLLOW, &ks) == 0) {
 memset(&st, 0, sizeof(st));
 st.st_dev = (unsigned long)new_encode_dev(ks.dev);
 st.st_ino = (unsigned long)ks.ino;
@@ -3620,7 +3722,7 @@ if (tgt) {
 struct kstat ks;
 struct statx stx;
 
-if (rs_fill_su_kstat(tgt, (flags & AT_SYMLINK_NOFOLLOW) ? 0 : LOOKUP_FOLLOW, &ks)) {
+if (rs_fill_su_kstat(tgt, (flags & AT_SYMLINK_NOFOLLOW) ? 0 : LOOKUP_FOLLOW, &ks) == 0) {
 memset(&stx, 0, sizeof(stx));
 stx.stx_mask = ks.result_mask;
 stx.stx_blksize = ks.blksize;
@@ -3657,11 +3759,58 @@ return rv;
 
 static const struct rs_kstat_entry *rs_kstat_lookup(u64 enc_dev, u64 ino);
 
+static inline bool rs_apply_kstat_to_stat(struct stat *st)
+{
+	const struct rs_kstat_entry *ks = rs_kstat_lookup((u64)st->st_dev, (u64)st->st_ino);
+
+	if (!ks)
+		return false;
+	st->st_dev = (unsigned long)new_encode_dev((dev_t)ks->spoof_dev);
+	st->st_ino = (unsigned long)ks->spoof_ino;
+	st->st_uid = ks->spoof_uid;
+	st->st_gid = ks->spoof_gid;
+	if (ks->blksize)
+		st->st_blksize = (int)ks->blksize;
+	st->st_atime = (long)ks->atime.tv_sec;
+	st->st_atime_nsec = (unsigned long)ks->atime.tv_nsec;
+	st->st_mtime = (long)ks->mtime.tv_sec;
+	st->st_mtime_nsec = (unsigned long)ks->mtime.tv_nsec;
+	st->st_ctime = (long)ks->ctime.tv_sec;
+	st->st_ctime_nsec = (unsigned long)ks->ctime.tv_nsec;
+	return true;
+}
+
+static inline bool rs_apply_kstat_to_statx(struct statx *stx)
+{
+	u64 cur_dev = (u64)new_encode_dev(MKDEV(stx->stx_dev_major, stx->stx_dev_minor));
+	const struct rs_kstat_entry *ks = rs_kstat_lookup(cur_dev, stx->stx_ino);
+
+	if (!ks)
+		return false;
+	stx->stx_dev_major = MAJOR((dev_t)ks->spoof_dev);
+	stx->stx_dev_minor = MINOR((dev_t)ks->spoof_dev);
+	stx->stx_ino = ks->spoof_ino;
+	stx->stx_uid = ks->spoof_uid;
+	stx->stx_gid = ks->spoof_gid;
+	if (ks->blksize)
+		stx->stx_blksize = ks->blksize;
+	stx->stx_atime.tv_sec = ks->atime.tv_sec;
+	stx->stx_atime.tv_nsec = (u32)ks->atime.tv_nsec;
+	stx->stx_mtime.tv_sec = ks->mtime.tv_sec;
+	stx->stx_mtime.tv_nsec = (u32)ks->mtime.tv_nsec;
+	stx->stx_ctime.tv_sec = ks->ctime.tv_sec;
+	stx->stx_ctime.tv_nsec = (u32)ks->ctime.tv_nsec;
+	if (ks->has_btime) {
+		stx->stx_btime.tv_sec = ks->btime.tv_sec;
+		stx->stx_btime.tv_nsec = (u32)ks->btime.tv_nsec;
+	}
+	return true;
+}
+
 static __maybe_unused noinline void rs_nfa_kstat_cold(const struct pt_regs *regs)
 {
 	void __user *ubuf;
 	struct stat st;
-	const struct rs_kstat_entry *ks;
 
 	if (unlikely(!in_task() || !current->mm))
 		return;
@@ -3670,23 +3819,8 @@ static __maybe_unused noinline void rs_nfa_kstat_cold(const struct pt_regs *regs
 		return;
 	if (copy_from_user(&st, ubuf, sizeof(st)) != 0)
 		return;
-	ks = rs_kstat_lookup((u64)st.st_dev, (u64)st.st_ino);
-	if (!ks)
+	if (!rs_apply_kstat_to_stat(&st))
 		return;
-
-	st.st_dev = (unsigned long)new_encode_dev((dev_t)ks->spoof_dev);
-	st.st_ino = (unsigned long)ks->spoof_ino;
-	st.st_uid = ks->spoof_uid;
-	st.st_gid = ks->spoof_gid;
-	if (ks->blksize)
-		st.st_blksize = (int)ks->blksize;
-	st.st_atime = (long)ks->atime.tv_sec;
-	st.st_atime_nsec = (unsigned long)ks->atime.tv_nsec;
-	st.st_mtime = (long)ks->mtime.tv_sec;
-	st.st_mtime_nsec = (unsigned long)ks->mtime.tv_nsec;
-	st.st_ctime = (long)ks->ctime.tv_sec;
-	st.st_ctime_nsec = (unsigned long)ks->ctime.tv_nsec;
-
 	if (copy_to_user(ubuf, &st, sizeof(st)) == 0)
 		atomic_inc(&hit_kstat);
 }
@@ -3792,31 +3926,8 @@ static __maybe_unused noinline void rs_stx_spoof_cold(const struct pt_regs *regs
 		return;
 	orig_dev_major = stx.stx_dev_major;
 
-	if (READ_ONCE(spoof_stat) && g_kstat_count > 0) {
-		u64 cur_dev = (u64)new_encode_dev(MKDEV(stx.stx_dev_major, stx.stx_dev_minor));
-		const struct rs_kstat_entry *ks = rs_kstat_lookup(cur_dev, stx.stx_ino);
-
-		if (ks) {
-			stx.stx_dev_major = MAJOR((dev_t)ks->spoof_dev);
-			stx.stx_dev_minor = MINOR((dev_t)ks->spoof_dev);
-			stx.stx_ino = ks->spoof_ino;
-			stx.stx_uid = ks->spoof_uid;
-			stx.stx_gid = ks->spoof_gid;
-			if (ks->blksize)
-				stx.stx_blksize = ks->blksize;
-			stx.stx_atime.tv_sec = ks->atime.tv_sec;
-			stx.stx_atime.tv_nsec = (u32)ks->atime.tv_nsec;
-			stx.stx_mtime.tv_sec = ks->mtime.tv_sec;
-			stx.stx_mtime.tv_nsec = (u32)ks->mtime.tv_nsec;
-			stx.stx_ctime.tv_sec = ks->ctime.tv_sec;
-			stx.stx_ctime.tv_nsec = (u32)ks->ctime.tv_nsec;
-			if (ks->has_btime) {
-				stx.stx_btime.tv_sec = ks->btime.tv_sec;
-				stx.stx_btime.tv_nsec = (u32)ks->btime.tv_nsec;
-			}
-			dirty = true;
-		}
-	}
+	if (READ_ONCE(spoof_stat) && g_kstat_count > 0 && rs_apply_kstat_to_statx(&stx))
+		dirty = true;
 
 #ifdef STATX_MNT_ID
 	if (READ_ONCE(hide_mounts) && g_mount_hide_count > 0 && g_mount_hides &&
@@ -3896,7 +4007,6 @@ static __maybe_unused noinline void rs_fstat_kstat_cold(const struct pt_regs *re
 {
 	void __user *ubuf;
 	struct stat st;
-	const struct rs_kstat_entry *ks;
 
 	if (unlikely(!in_task() || !current->mm))
 		return;
@@ -3905,23 +4015,8 @@ static __maybe_unused noinline void rs_fstat_kstat_cold(const struct pt_regs *re
 		return;
 	if (copy_from_user(&st, ubuf, sizeof(st)) != 0)
 		return;
-	ks = rs_kstat_lookup((u64)st.st_dev, (u64)st.st_ino);
-	if (!ks)
+	if (!rs_apply_kstat_to_stat(&st))
 		return;
-
-	st.st_dev = (unsigned long)new_encode_dev((dev_t)ks->spoof_dev);
-	st.st_ino = (unsigned long)ks->spoof_ino;
-	st.st_uid = ks->spoof_uid;
-	st.st_gid = ks->spoof_gid;
-	if (ks->blksize)
-		st.st_blksize = (int)ks->blksize;
-	st.st_atime = (long)ks->atime.tv_sec;
-	st.st_atime_nsec = (unsigned long)ks->atime.tv_nsec;
-	st.st_mtime = (long)ks->mtime.tv_sec;
-	st.st_mtime_nsec = (unsigned long)ks->mtime.tv_nsec;
-	st.st_ctime = (long)ks->ctime.tv_sec;
-	st.st_ctime_nsec = (unsigned long)ks->ctime.tv_nsec;
-
 	if (copy_to_user(ubuf, &st, sizeof(st)) == 0)
 		atomic_inc(&hit_kstat);
 }
@@ -3990,6 +4085,59 @@ static const char *rs_vfs_lookup_norm(const char *norm, size_t nlen, bool *is_re
 	return NULL;
 }
 
+static __maybe_unused noinline const char *rs_vfs_match_long_user(int dfd,
+								  const char __user *upath,
+								  bool *is_remove_out)
+{
+	char *lbuf, *full = NULL;
+	char dir_buf[RS_VFS_MAX_PATH];
+	char norm[RS_VFS_MAX_PATH];
+	const char *ret = NULL;
+	long copied;
+	size_t nlen;
+
+	*is_remove_out = false;
+	lbuf = kvmalloc(PATH_MAX, GFP_KERNEL);
+	if (!lbuf)
+		return NULL;
+	copied = strncpy_from_user(lbuf, upath, PATH_MAX - 1);
+	if (copied <= 0)
+		goto out;
+	if (copied >= PATH_MAX)
+		copied = PATH_MAX - 1;
+	lbuf[copied] = '\0';
+
+	if (lbuf[0] == '/') {
+		nlen = rs_normalize_abs_path(lbuf, norm, sizeof(norm));
+	} else {
+		const char *dir = rs_resolve_dfd_dir(dfd, dir_buf, sizeof(dir_buf));
+		size_t dlen;
+
+		if (!dir)
+			goto out;
+		dlen = strnlen(dir, sizeof(dir_buf));
+		if (dlen == 0 || dlen + 1 + (size_t)copied >= PATH_MAX)
+			goto out;
+		full = kvmalloc(PATH_MAX, GFP_KERNEL);
+		if (!full)
+			goto out;
+		memcpy(full, dir, dlen);
+		if (dlen == 1 && dir[0] == '/') {
+			memcpy(full + 1, lbuf, (size_t)copied + 1);
+		} else {
+			full[dlen] = '/';
+			memcpy(full + dlen + 1, lbuf, (size_t)copied + 1);
+		}
+		nlen = rs_normalize_abs_path(full, norm, sizeof(norm));
+	}
+	if (nlen > 0)
+		ret = rs_vfs_lookup_norm(norm, nlen, is_remove_out);
+out:
+	kvfree(full);
+	kvfree(lbuf);
+	return ret;
+}
+
 static __maybe_unused noinline const char *rs_vfs_match_user(int dfd, const char __user *upath,
 							     bool *is_remove_out)
 {
@@ -4002,8 +4150,10 @@ static __maybe_unused noinline const char *rs_vfs_match_user(int dfd, const char
 	if (!upath || !in_task() || !current->mm)
 		return NULL;
 	copied = strncpy_from_user(raw, upath, sizeof(raw) - 1);
-	if (copied <= 0 || copied >= (long)sizeof(raw) - 1)
+	if (copied <= 0)
 		return NULL;
+	if (unlikely(copied >= (long)sizeof(raw) - 1))
+		return rs_vfs_match_long_user(dfd, upath, is_remove_out);
 	raw[copied] = '\0';
 	nlen = rs_resolve_fn_norm(dfd, raw, norm, sizeof(norm));
 	if (nlen == 0)
@@ -4031,8 +4181,11 @@ static __maybe_unused noinline long rs_vfs_fa_cold(const struct pt_regs *regs, b
 		return 0;
 	*handled = true;
 	atomic_inc(&hit_lookup);
-	if (!rs_fill_su_kstat(dst, LOOKUP_FOLLOW, &ks))
-		return -ENOENT;
+	{
+		int kerr = rs_fill_su_kstat(dst, LOOKUP_FOLLOW, &ks);
+		if (kerr != 0)
+			return kerr;
+	}
 	if (mode == 0)
 		return 0;
 	if ((mode & 2) && !uid_eq(current_fsuid(), GLOBAL_ROOT_UID))
@@ -4118,8 +4271,11 @@ static __maybe_unused noinline long rs_vfs_nfa_cold(const struct pt_regs *regs, 
 		return 0;
 	*handled = true;
 	atomic_inc(&hit_lookup);
-	if (!rs_fill_su_kstat(dst, (flags & AT_SYMLINK_NOFOLLOW) ? 0 : LOOKUP_FOLLOW, &ks))
-		return -ENOENT;
+	{
+		int kerr = rs_fill_su_kstat(dst, (flags & AT_SYMLINK_NOFOLLOW) ? 0 : LOOKUP_FOLLOW, &ks);
+		if (kerr != 0)
+			return kerr;
+	}
 	memset(&st, 0, sizeof(st));
 	st.st_dev = (unsigned long)new_encode_dev(ks.dev);
 	st.st_ino = (unsigned long)ks.ino;
@@ -4137,10 +4293,16 @@ static __maybe_unused noinline long rs_vfs_nfa_cold(const struct pt_regs *regs, 
 	st.st_mtime_nsec = (unsigned long)ks.mtime.tv_nsec;
 	st.st_ctime = (long)ks.ctime.tv_sec;
 	st.st_ctime_nsec = (unsigned long)ks.ctime.tv_nsec;
-	if (!access_ok(ustat, sizeof(st)) || copy_to_user(ustat, &st, sizeof(st)) != 0)
-		return -EFAULT;
-	if (READ_ONCE(spoof_stat) && g_kstat_count > 0)
-		rs_nfa_kstat_cold(regs);
+	{
+		bool spoofed = false;
+
+		if (READ_ONCE(spoof_stat) && g_kstat_count > 0)
+			spoofed = rs_apply_kstat_to_stat(&st);
+		if (!access_ok(ustat, sizeof(st)) || copy_to_user(ustat, &st, sizeof(st)) != 0)
+			return -EFAULT;
+		if (spoofed)
+			atomic_inc(&hit_kstat);
+	}
 	return 0;
 }
 
@@ -4168,8 +4330,11 @@ static __maybe_unused noinline long rs_vfs_stx_cold(const struct pt_regs *regs, 
 		return 0;
 	*handled = true;
 	atomic_inc(&hit_lookup);
-	if (!rs_fill_su_kstat(dst, (flags & AT_SYMLINK_NOFOLLOW) ? 0 : LOOKUP_FOLLOW, &ks))
-		return -ENOENT;
+	{
+		int kerr = rs_fill_su_kstat(dst, (flags & AT_SYMLINK_NOFOLLOW) ? 0 : LOOKUP_FOLLOW, &ks);
+		if (kerr != 0)
+			return kerr;
+	}
 	memset(&stx, 0, sizeof(stx));
 	stx.stx_mask = ks.result_mask;
 	stx.stx_blksize = ks.blksize;
@@ -4194,10 +4359,16 @@ static __maybe_unused noinline long rs_vfs_stx_cold(const struct pt_regs *regs, 
 	stx.stx_rdev_minor = MINOR(ks.rdev);
 	stx.stx_dev_major = MAJOR(ks.dev);
 	stx.stx_dev_minor = MINOR(ks.dev);
-	if (!access_ok(ustx, sizeof(stx)) || copy_to_user(ustx, &stx, sizeof(stx)) != 0)
-		return -EFAULT;
-	if (READ_ONCE(spoof_stat) && g_kstat_count > 0)
-		rs_stx_spoof_cold(regs);
+	{
+		bool spoofed = false;
+
+		if (READ_ONCE(spoof_stat) && g_kstat_count > 0)
+			spoofed = rs_apply_kstat_to_statx(&stx);
+		if (!access_ok(ustx, sizeof(stx)) || copy_to_user(ustx, &stx, sizeof(stx)) != 0)
+			return -EFAULT;
+		if (spoofed)
+			atomic_inc(&hit_kstat);
+	}
 	return 0;
 }
 
@@ -4387,6 +4558,196 @@ if (!sct_open_active &&
 	}
 }
 
+static __maybe_unused noinline long rs_vfs_sfs_cold(const struct pt_regs *regs, bool *handled)
+{
+	const char __user *upath = (const char __user *)regs->regs[0];
+	bool is_rm = false;
+
+	*handled = false;
+	if (!upath)
+		return 0;
+	(void)rs_vfs_match_user(AT_FDCWD, upath, &is_rm);
+	if (is_rm) {
+		*handled = true;
+		atomic_inc(&hit_lookup);
+		return -ENOENT;
+	}
+	return 0;
+}
+
+static __maybe_unused noinline long rs_hook_sys_statfs(const struct pt_regs *regs)
+{
+	atomic_long_t *inf;
+	long rv;
+
+	inf = rs_inflight_enter();
+	if (unlikely(READ_ONCE(hide_zw) && regs &&
+		     rs_zw_should_block_user(AT_FDCWD,
+					     (const char __user *)regs->regs[0]))) {
+		rs_inflight_exit(inf);
+		return -ENOENT;
+	}
+	if (unlikely(READ_ONCE(g_vfs_sct_active) && regs)) {
+		bool h = false;
+
+		rv = rs_vfs_sfs_cold(regs, &h);
+		if (h) {
+			rs_inflight_exit(inf);
+			return rv;
+		}
+	}
+	rv = orig_sys_sfs(regs);
+	rs_inflight_exit(inf);
+	return rv;
+}
+
+static __maybe_unused rs_syscall_fn rs_cfi_sfs_tbl[1] = {
+	rs_hook_sys_statfs,
+};
+
+static void rs_try_install_sct_statfs_hook(void)
+{
+	rs_syscall_fn *sct;
+
+	if (sct_sfs_active || rs_resolve_kln() < 0)
+		return;
+	sct = (rs_syscall_fn *)rs_call_kln("sys_call_table");
+	if (!sct)
+		return;
+	if (rs_install_one_sct(sct, __NR_statfs, "__arm64_sys_statfs",
+			       rs_hook_sys_statfs, READ_ONCE(rs_cfi_sfs_tbl[0]),
+			       &orig_sys_sfs, &g_sct_sfs_slot)) {
+		sct_sfs_active = true;
+		pr_info("rs_vfs: sct_sfs active!\n");
+	}
+}
+
+struct rs_uapi_statfs {
+	long f_type;
+	long f_bsize;
+	u64 f_blocks;
+	u64 f_bfree;
+	u64 f_bavail;
+	u64 f_files;
+	u64 f_ffree;
+	__kernel_fsid_t f_fsid;
+	long f_namelen;
+	long f_frsize;
+	long f_flags;
+	long f_spare[4];
+};
+
+static const struct rs_kstatfs_spoof *rs_lookup_fd_kfs(unsigned int target_fd)
+{
+	struct files_struct *files;
+	struct fdtable *fdt;
+	struct file *f = NULL;
+	const struct rs_kstatfs_spoof *kfs = NULL;
+
+	if (!in_task() || !current->files)
+		return NULL;
+	files = current->files;
+	spin_lock(&files->file_lock);
+	fdt = files_fdtable(files);
+	if (target_fd < fdt->max_fds)
+		f = rcu_dereference_protected(fdt->fd[target_fd],
+					      lockdep_is_held(&files->file_lock));
+	if (f) {
+		struct inode *in = file_inode(f);
+
+		if (in && in->i_sb && g_kstat_count > 0) {
+			const struct rs_kstat_entry *ks =
+				rs_kstat_lookup((u64)new_encode_dev(in->i_sb->s_dev),
+						(u64)in->i_ino);
+
+			if (ks && ks->kfs.valid)
+				kfs = &ks->kfs;
+		}
+		if (!kfs && in && in->i_sb &&
+		    in->i_sb->s_magic == OVERLAYFS_SUPER_MAGIC &&
+		    g_mount_hide_count > 0 && p_d_path) {
+			char pbuf[RS_VFS_MAX_PATH];
+			struct path fp = f->f_path;
+			char *dp = rs_call_d_path(&fp, pbuf, sizeof(pbuf));
+
+			if (!IS_ERR_OR_NULL(dp) && dp[0] == '/') {
+				const struct rs_mount_hide *mh = rs_match_mount_hide(dp, strlen(dp));
+
+				if (mh && mh->kfs.valid)
+					kfs = &mh->kfs;
+			}
+		}
+	}
+	spin_unlock(&files->file_lock);
+	return kfs;
+}
+
+static __maybe_unused noinline void rs_fstatfs_spoof_cold(const struct pt_regs *regs)
+{
+	const struct rs_kstatfs_spoof *sf;
+	void __user *ubuf;
+	struct rs_uapi_statfs st;
+
+	if (unlikely(!in_task() || !current->mm))
+		return;
+	ubuf = (void __user *)regs->regs[1];
+	if (!ubuf || !access_ok(ubuf, sizeof(st)))
+		return;
+	sf = rs_lookup_fd_kfs((unsigned int)regs->regs[0]);
+	if (!sf || !sf->valid)
+		return;
+	if (copy_from_user(&st, ubuf, sizeof(st)) != 0)
+		return;
+	st.f_type = sf->f_type;
+	st.f_bsize = sf->f_bsize;
+	st.f_blocks = sf->f_blocks;
+	st.f_bfree = sf->f_bfree;
+	st.f_bavail = sf->f_bavail;
+	st.f_files = sf->f_files;
+	st.f_ffree = sf->f_ffree;
+	st.f_fsid = sf->f_fsid;
+	st.f_namelen = sf->f_namelen;
+	st.f_frsize = sf->f_frsize;
+	st.f_flags = sf->f_flags;
+	if (copy_to_user(ubuf, &st, sizeof(st)) == 0)
+		atomic_inc(&hit_kstat);
+}
+
+static __maybe_unused noinline long rs_hook_sys_fstatfs(const struct pt_regs *regs)
+{
+	atomic_long_t *inf;
+	long rv;
+
+	inf = rs_inflight_enter();
+	rv = orig_sys_fsfs(regs);
+	if (unlikely(rv == 0 && regs && READ_ONCE(spoof_stat) &&
+		     (g_kstat_count > 0 || g_mount_hide_count > 0)))
+		rs_fstatfs_spoof_cold(regs);
+	rs_inflight_exit(inf);
+	return rv;
+}
+
+static __maybe_unused rs_syscall_fn rs_cfi_fsfs_tbl[1] = {
+	rs_hook_sys_fstatfs,
+};
+
+static void rs_try_install_sct_fstatfs_hook(void)
+{
+	rs_syscall_fn *sct;
+
+	if (sct_fsfs_active || rs_resolve_kln() < 0)
+		return;
+	sct = (rs_syscall_fn *)rs_call_kln("sys_call_table");
+	if (!sct)
+		return;
+	if (rs_install_one_sct(sct, __NR_fstatfs, "__arm64_sys_fstatfs",
+			       rs_hook_sys_fstatfs, READ_ONCE(rs_cfi_fsfs_tbl[0]),
+			       &orig_sys_fsfs, &g_sct_fsfs_slot)) {
+		sct_fsfs_active = true;
+		pr_info("rs_vfs: sct_fsfs active!\n");
+	}
+}
+
 static void rs_try_install_sct_stat_hooks(void)
 {
 rs_syscall_fn *sct;
@@ -4513,6 +4874,8 @@ static bool rs_try_install_sct_fa_hook(void) { return false; }
 static void rs_try_install_sct_prio_hooks(void) {}
 static void rs_try_install_sct_stat_hooks(void) {}
 static void rs_try_install_sct_open_hook(void) {}
+static void rs_try_install_sct_statfs_hook(void) {}
+static void rs_try_install_sct_fstatfs_hook(void) {}
 static inline void rs_call_sync_rcu_tasks(void) {}
 #endif
 
@@ -5090,16 +5453,31 @@ return 0;
 
 static bool rs_seq_line_is_hidden(const char *line, size_t len)
 {
-	int i;
+	const char *p, *end, *scan_end;
+	bool need_ovl, is_ovl = false;
 
 	if (unlikely(!line || len < 13))
 		return false;
-	if (unlikely(strnstr(line, "/data/adb/", len)) &&
-	    (strnstr(line, "/data/adb/modules", len) ||
-	     strnstr(line, "/data/adb/.rs", len)))
-		return true;
+	need_ovl = (g_mount_hides && g_mount_hide_count > 0);
+	p = line;
+	end = line + len;
+	scan_end = need_ovl ? (end - 7) : (end - 13);
 
-	if (g_mount_hides && g_mount_hide_count > 0 && strnstr(line, "overlay", len)) {
+	while (p <= scan_end) {
+		if (*p == '/' && p + 13 <= end && p[1] == 'd' &&
+		    memcmp(p, "/data/adb/", 10) == 0) {
+			if ((p + 17 <= end && memcmp(p + 10, "modules", 7) == 0) ||
+			    memcmp(p + 10, ".rs", 3) == 0)
+				return true;
+		} else if (need_ovl && !is_ovl && *p == 'o' &&
+			   memcmp(p, "overlay", 7) == 0) {
+			is_ovl = true;
+		}
+		p++;
+	}
+	if (unlikely(is_ovl)) {
+		int i;
+
 		for (i = 0; i < g_mount_hide_count; i++) {
 			const struct rs_mount_hide *mh = &g_mount_hides[i];
 			const char *hit = strnstr(line, mh->path, len);
@@ -5271,6 +5649,8 @@ bool need_mounts = READ_ONCE(hide_mounts);
 bool need_stx_any = need_kstat || (need_mounts && g_mount_hide_count > 0);
 	bool want_stat = (need_path_sct || need_stx_any) && allow_sct && (mask & RS_SCT_STAT);
 bool want_open = need_path_sct && allow_sct && (mask & RS_SCT_OPEN);
+bool want_sfs = need_path_sct && allow_sct && (mask & RS_SCT_STATFS);
+bool want_fsfs = need_statfs && allow_sct && (mask & RS_SCT_STATFS);
 bool sct_path_ready;
 bool need_open;
 bool need_lookup;
@@ -5299,16 +5679,6 @@ if (!want_sp && sct_sp_active && g_sct_sp_slot && orig_sys_sp) {
 if (!want_io && sct_io_active && g_sct_io_slot && orig_sys_io) {
 		rs_sct_write_slot(g_sct_io_slot, g_sct_io_hook, orig_sys_io);
 		sct_io_active = false;
-	g_prio_fast_gp = false;
-	g_prio_fast_sp = false;
-	g_prio_fast_io = false;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-	g_sct_gp_hook = NULL;
-	g_sct_sp_hook = NULL;
-	g_sct_io_hook = NULL;
-	g_sync_tasks_probed = false;
-	p_sync_rcu_tasks = NULL;
-#endif
 		g_sct_io_slot = NULL;
 		g_sct_io_hook = NULL;
 		g_prio_fast_io = false;
@@ -5360,31 +5730,42 @@ if (want_stat && (!sct_nfa_active || !sct_stx_active || !sct_fstat_active))
 rs_try_install_sct_stat_hooks();
 if (want_open && (!sct_open_active || !sct_open2_active))
 		rs_try_install_sct_open_hook();
+if (want_sfs && !sct_sfs_active)
+	rs_try_install_sct_statfs_hook();
+if (want_fsfs && !sct_fsfs_active)
+	rs_try_install_sct_fstatfs_hook();
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-if (!want_open && sct_open2_active && g_sct_open2_slot && orig_sys_open2) {
+if (!want_fsfs && sct_fsfs_active && g_sct_fsfs_slot && orig_sys_fsfs) {
+		rs_sct_write_slot(g_sct_fsfs_slot, rs_hook_sys_fstatfs, orig_sys_fsfs);
+		sct_fsfs_active = false;
+		g_sct_fsfs_slot = NULL;
+	}
+	if (!want_sfs && sct_sfs_active && g_sct_sfs_slot && orig_sys_sfs) {
+		rs_sct_write_slot(g_sct_sfs_slot, rs_hook_sys_statfs, orig_sys_sfs);
+		sct_sfs_active = false;
+		g_sct_sfs_slot = NULL;
+	}
+	if (!want_open && sct_open2_active && g_sct_open2_slot && orig_sys_open2) {
 		rs_sct_write_slot(g_sct_open2_slot, rs_hook_sys_openat2, orig_sys_open2);
 		sct_open2_active = false;
 		g_sct_open2_slot = NULL;
-		g_mounts_show_slot = NULL;
 	}
 	if (!want_open && sct_open_active && g_sct_open_slot && orig_sys_open) {
 		rs_sct_write_slot(g_sct_open_slot, rs_hook_sys_openat, orig_sys_open);
 		sct_open_active = false;
 		g_sct_open_slot = NULL;
-		g_sct_open2_slot = NULL;
 	}
-if (!want_stat && sct_fstat_active && g_sct_fstat_slot && orig_sys_fstat) {
+	if (!want_stat && sct_fstat_active && g_sct_fstat_slot && orig_sys_fstat) {
 		rs_sct_write_slot(g_sct_fstat_slot, rs_hook_sys_fstat, orig_sys_fstat);
 		sct_fstat_active = false;
 		g_sct_fstat_slot = NULL;
 	}
 	if (!want_stat && sct_stx_active && g_sct_stx_slot && orig_sys_stx) {
-rs_sct_write_slot(g_sct_stx_slot, rs_hook_sys_statx, orig_sys_stx);
-sct_stx_active = false;
-g_sct_stx_slot = NULL;
-		g_sct_fstat_slot = NULL;
-}
+		rs_sct_write_slot(g_sct_stx_slot, rs_hook_sys_statx, orig_sys_stx);
+		sct_stx_active = false;
+		g_sct_stx_slot = NULL;
+	}
 if (!want_stat && sct_nfa_active && g_sct_nfa_slot && orig_sys_nfa) {
 rs_sct_write_slot(g_sct_nfa_slot, rs_hook_sys_newfstatat, orig_sys_nfa);
 sct_nfa_active = false;
@@ -5403,7 +5784,8 @@ g_sct_fa_slot = NULL;
 #endif
 
 sct_path_ready = allow_sct && sct_fa_active && sct_fa2_active &&
-			 sct_nfa_active && sct_stx_active && sct_open_active && sct_open2_active;
+			 sct_nfa_active && sct_stx_active && sct_open_active &&
+			 sct_open2_active && sct_sfs_active;
 	WRITE_ONCE(g_vfs_sct_active, allow_sct && vfs_sct_want && sct_path_ready);
 	need_open = (has_vfs_open && !READ_ONCE(g_vfs_sct_active)) || ((zw_on || su_on) && !sct_open_active);
 	need_lookup = (has_vfs_open && !READ_ONCE(g_vfs_sct_active)) || ((zw_on || su_on) && !sct_path_ready);
@@ -5554,7 +5936,7 @@ unregister_kretprobe(&rp_readlinkat);
 readlink_registered = false;
 }
 
-if (need_statfs && p_vfs_statfs && !vfs_statfs_registered) {
+if (!sct_fsfs_active && need_statfs && p_vfs_statfs && !vfs_statfs_registered) {
 memset(&rp_vfs_statfs, 0, sizeof(rp_vfs_statfs));
 rp_vfs_statfs.kp.symbol_name = "vfs_statfs";
 rp_vfs_statfs.entry_handler = rp_vfs_statfs_entry;
@@ -5565,7 +5947,7 @@ if (register_kretprobe(&rp_vfs_statfs) == 0)
 vfs_statfs_registered = true;
 else
 pr_warn("rs_vfs: register_kretprobe(vfs_statfs) failed\n");
-} else if (!need_statfs && vfs_statfs_registered) {
+} else if ((sct_fsfs_active || !need_statfs) && vfs_statfs_registered) {
 unregister_kretprobe(&rp_vfs_statfs);
 vfs_statfs_registered = false;
 }
@@ -5926,7 +6308,7 @@ for_each_possible_cpu(cpu)
 se_total += READ_ONCE(per_cpu(pcpu_hit_se, cpu));
 
 return scnprintf(buffer, PAGE_SIZE,
-"mode=%s xattr=%d fa_sct=%d fa2_sct=%d prio_sct=%d pf=%d%d%d rules=%d open_rules=%d rm_dirs=%d se_types=%d swa_rules=%d zw=%d kstat_rules=%d spoof=%d open=%d lookup=%d exec=%d su=%d se=%lu swa=%d huid=%d zw_hits=%d kstat=%d mnt=%d hooks=o%d,l%d,e%d,gn%d,fa%d:%d,fa2%d:%d,gp%d:%d,io%d:%d,op%d,op2%d,nfa%d,stx%d,fs%d,st%d:%d:%d,mnt%d:%d:%d,mo%d,bl%d,vs%d\n",
+"mode=%s xattr=%d fa_sct=%d fa2_sct=%d prio_sct=%d pf=%d%d%d rules=%d open_rules=%d rm_dirs=%d se_types=%d swa_rules=%d zw=%d kstat_rules=%d spoof=%d open=%d lookup=%d exec=%d su=%d se=%lu swa=%d huid=%d zw_hits=%d kstat=%d mnt=%d hooks=o%d,l%d,e%d,gn%d,fa%d:%d,fa2%d:%d,gp%d:%d,io%d:%d,op%d,op2%d,nfa%d,stx%d,fs%d,st%d:%d:%d,mnt%d:%d:%d,mo%d,bl%d,vs%d,sfs%d,fsfs%d\n",
 mode, xattr_hook_active ? 1 : 0, sct_fa_active ? 1 : 0, sct_fa2_active ? 1 : 0,
 (sct_gp_active || sct_io_active) ? 1 : 0, g_prio_fast_gp ? 1 : 0, g_prio_fast_sp ? 1 : 0, g_prio_fast_io ? 1 : 0, g_rule_count, g_open_rule_count,
 g_rm_dir_count, g_hide_count, g_swa_count, READ_ONCE(hide_zw) ? 1 : 0,
@@ -5944,7 +6326,7 @@ sct_io_active ? 1 : 0, ioprio_registered ? 1 : 0,
 sct_open_active ? 1 : 0, sct_open2_active ? 1 : 0, sct_nfa_active ? 1 : 0, sct_stx_active ? 1 : 0, sct_fstat_active ? 1 : 0,
 		fstatat_registered ? 1 : 0, fstat_registered ? 1 : 0, statx_registered ? 1 : 0,
 mountinfo_registered ? 1 : 0, vfsmnt_registered ? 1 : 0, vfsstat_registered ? 1 : 0,
-		mnt_ops_active ? 1 : 0, bl_hook_active ? 1 : 0, READ_ONCE(g_vfs_sct_active) ? 1 : 0);
+		mnt_ops_active ? 1 : 0, bl_hook_active ? 1 : 0, READ_ONCE(g_vfs_sct_active) ? 1 : 0, sct_sfs_active ? 1 : 0, sct_fsfs_active ? 1 : 0);
 }
 
 static int rs_spoof_stat_set(const char *val, const struct kernel_param *kp)
@@ -6776,7 +7158,7 @@ kfree(old_hu);
 kfree(old_rt);
 }
 
-if (bl_hook_active || spa_hook_active || xattr_hook_active || sct_fa_active || sct_fa2_active || sct_gp_active || sct_sp_active || sct_io_active || sct_nfa_active || sct_stx_active || sct_fstat_active || sct_open_active || sct_open2_active || mnt_ops_active) {
+if (bl_hook_active || spa_hook_active || xattr_hook_active || sct_fa_active || sct_fa2_active || sct_gp_active || sct_sp_active || sct_io_active || sct_nfa_active || sct_stx_active || sct_fstat_active || sct_open_active || sct_open2_active || sct_sfs_active || sct_fsfs_active || mnt_ops_active) {
 struct rs_bl_patch_arg arg = {
 .addr1 = bl_hook_active ? g_blr_addr : NULL,
 .insn1 = g_orig_blr_insn,
@@ -6798,6 +7180,16 @@ stop_machine(rs_apply_bl_stop, &arg, NULL);
 			rs_kptr_write_slot((void **)g_mounts_show_slot, (void *)rs_hook_m_show, (void *)orig_m_show);
 			mnt_ops_active = false;
 			g_mounts_show_slot = NULL;
+		}
+		if (sct_fsfs_active && g_sct_fsfs_slot && orig_sys_fsfs) {
+			rs_sct_write_slot(g_sct_fsfs_slot, rs_hook_sys_fstatfs, orig_sys_fsfs);
+			sct_fsfs_active = false;
+			g_sct_fsfs_slot = NULL;
+		}
+		if (sct_sfs_active && g_sct_sfs_slot && orig_sys_sfs) {
+			rs_sct_write_slot(g_sct_sfs_slot, rs_hook_sys_statfs, orig_sys_sfs);
+			sct_sfs_active = false;
+			g_sct_sfs_slot = NULL;
 		}
 		if (sct_open2_active && g_sct_open2_slot && orig_sys_open2) {
 			rs_sct_write_slot(g_sct_open2_slot, rs_hook_sys_openat2, orig_sys_open2);
@@ -6869,6 +7261,8 @@ stop_machine(rs_apply_bl_stop, &arg, NULL);
 		sct_fstat_active = false;
 		sct_open_active = false;
 		sct_open2_active = false;
+		sct_sfs_active = false;
+		sct_fsfs_active = false;
 		mnt_ops_active = false;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 		g_sct_fa_slot = NULL;
@@ -6879,6 +7273,11 @@ stop_machine(rs_apply_bl_stop, &arg, NULL);
 		g_sct_nfa_slot = NULL;
 		g_sct_stx_slot = NULL;
 		g_sct_open_slot = NULL;
+		g_sct_open2_slot = NULL;
+		g_sct_sfs_slot = NULL;
+		g_sct_fsfs_slot = NULL;
+		g_sct_fstat_slot = NULL;
+		g_mounts_show_slot = NULL;
 #endif
 		synchronize_rcu();
 		rs_call_sync_rcu_tasks();
@@ -6896,6 +7295,8 @@ stop_machine(rs_apply_bl_stop, &arg, NULL);
 		orig_sys_fstat = NULL;
 		orig_sys_open = NULL;
 		orig_sys_open2 = NULL;
+		orig_sys_sfs = NULL;
+		orig_sys_fsfs = NULL;
 		orig_m_show = NULL;
 #endif
 if (rs_total_inflight() > 0)
@@ -7031,6 +7432,9 @@ BUILD_BUG_ON(offsetof(struct filename, iname) != 32);
 	BUILD_BUG_ON(offsetof(struct pt_regs, regs[0]) != 0);
 	BUILD_BUG_ON(offsetof(struct pt_regs, regs[1]) != 8);
 	BUILD_BUG_ON(offsetof(struct seq_operations, show) != 24);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+	BUILD_BUG_ON(sizeof(struct rs_uapi_statfs) != 120);
+#endif
 
 memset(g_buckets, 0, sizeof(g_buckets));
 memset(g_hide_buckets, 0, sizeof(g_hide_buckets));
@@ -7086,6 +7490,8 @@ bl_hook_active = false;
 	sct_fstat_active = false;
 	sct_open_active = false;
 	sct_open2_active = false;
+	sct_sfs_active = false;
+	sct_fsfs_active = false;
 	mnt_ops_active = false;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 	g_mounts_show_slot = NULL;
@@ -7188,7 +7594,7 @@ if (!open_registered && !lookup_registered && !exec_registered &&
 	    !getname_registered && !fa_registered && !fa2_registered &&
 	    !sct_fa_active && !sct_fa2_active && !sct_gp_active &&
 	    !sct_sp_active && !sct_io_active && !sct_nfa_active &&
-	    !sct_stx_active && !sct_fstat_active && !sct_open_active && !sct_open2_active && !mnt_ops_active && !getprio_registered &&
+	    !sct_stx_active && !sct_fstat_active && !sct_open_active && !sct_open2_active && !sct_sfs_active && !sct_fsfs_active && !mnt_ops_active && !getprio_registered &&
 	    !setprio_registered && !ioprio_registered && !fstatat_registered &&
 	    !fstat_registered && !statx_registered && !readlink_registered &&
 	    !vfs_statfs_registered && !mountinfo_registered && !vfsmnt_registered &&
