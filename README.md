@@ -76,6 +76,7 @@ Combining a bilingual Material 3 app with runtime policy patching (`rz_sepolicy.
 
 本项目在实现与适配过程中参考或集成了以下开源项目与工具：
 
+- **[晴雨测试 / QingYuTesting](https://github.com/lovepang070407-ops/QingYuTesting)** — 姊妹项目 / 本工具箱的“御用”红蓝对抗靶场（倒逼 `rs_vfs` 进化到零陷阱 `bl_fast` + `sys_call_table` 的最大功臣 😄）
 - **[SKRoot / SKRoot-linuxKernelRoot](https://github.com/abcz316/SKRoot-linuxKernelRoot)** — 底层 RootShell 测试环境与内核 Patch 行为分析参考
 - **[Ballast](https://github.com/menhdaoshuu/Ballast)** — 诊断报告格式参考
 - **[NyaZygisk](https://github.com/HSSkyBoy/NyaZygisk)** — 独立 Zygisk / Zygisk Next 注入引擎（基于 [NeoZygisk](https://github.com/JingMatrix/NeoZygisk)）
