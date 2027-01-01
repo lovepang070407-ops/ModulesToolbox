@@ -26,6 +26,8 @@ SU_SOCK_FILE="$SU_STATE/sock_name"
 SU_PID_FILE="$SU_STATE/rs_sud.pid"
 D2O_DIR_FILE="$SU_STATE/d2o_dir"
 VFS_STAGE_DIR_FILE="$SU_STATE/vfs_dir"
+VFS_NEW_LIST="$PAYLOAD/.vfs_new_paths"
+VFS_PREV_NEW="$PAYLOAD/.vfs_prev_new"
 SELF_UID_FILE="$SU_STATE/self.uid"
 HIDE_ZW_FILE="$SU_STATE/hide_zw"
 HIDE_UIDS_FILE="$SU_STATE/hide_uids"
@@ -944,20 +946,70 @@ apply_sepolicy_if_needed() {
   return 0
 }
 
-label_module_sysfile() {
-  f="$1"; rel="$2"
-  case "$rel" in
-    *.so)
-      chmod 0644 "$f" 2>/dev/null || true
-      chcon u:object_r:system_lib_file:s0 "$f" 2>/dev/null || true ;;
-    */bin/*|*/xbin/*|*.sh)
-      chmod 0755 "$f" 2>/dev/null || true
-      chcon u:object_r:system_file:s0 "$f" 2>/dev/null || true ;;
-    *)
-      if [ -x "$f" ]; then chmod 0755 "$f" 2>/dev/null || true
-      else chmod 0644 "$f" 2>/dev/null || true; fi
-      chcon u:object_r:system_file:s0 "$f" 2>/dev/null || true ;;
+get_path_ctx() {
+  _gc_p="$1"
+  _gc_c=$(/system/bin/stat -c '%C' "$_gc_p" 2>/dev/null)
+  if [ -z "$_gc_c" ] || [ "$_gc_c" = "?" ] || [ "$_gc_c" = "(null)" ]; then
+    _gc_c=$(/system/bin/ls -dZ "$_gc_p" 2>/dev/null | awk '{print $1}')
+  fi
+  case "$_gc_c" in
+    u:object_r:*) printf '%s' "$_gc_c"; return 0 ;;
   esac
+  return 1
+}
+
+resolve_vfs_ctx() {
+  _rv_path="$1"; _rv_dir="${2:-0}"
+  _rv_canon="$_rv_path"
+  case "$_rv_path" in
+    /system/vendor/*|/system/product/*|/system/system_ext/*|/system/odm/*)
+      _rv_canon="/${_rv_path#/system/}" ;;
+  esac
+  for _rv_probe in "$_rv_path" "$_rv_canon"; do
+    if [ -e "$_rv_probe" ] || [ -L "$_rv_probe" ]; then
+      if _rv_c=$(get_path_ctx "$_rv_probe"); then
+        printf '%s' "$_rv_c"
+        return 0
+      fi
+    fi
+  done
+  _rv_cur="$_rv_canon"
+  while [ -n "$_rv_cur" ] && [ "$_rv_cur" != "/" ]; do
+    _rv_cur=$(dirname "$_rv_cur")
+    if [ -d "$_rv_cur" ]; then
+      if _rv_c=$(get_path_ctx "$_rv_cur"); then
+        case "$_rv_c" in
+          u:object_r:rootfs:s0|u:object_r:system_data_file:s0|u:object_r:system_data_root_file:s0) break ;;
+          *) printf '%s' "$_rv_c"; return 0 ;;
+        esac
+      fi
+    fi
+  done
+  if [ "$_rv_dir" = "1" ]; then
+    case "$_rv_canon" in
+      /vendor/*|/odm/*) printf 'u:object_r:vendor_file:s0' ;;
+      *) printf 'u:object_r:system_file:s0' ;;
+    esac
+    return 0
+  fi
+  case "$_rv_canon" in
+    /vendor/*|/odm/*) printf 'u:object_r:vendor_file:s0' ;;
+    *.so) printf 'u:object_r:system_lib_file:s0' ;;
+    *) printf 'u:object_r:system_file:s0' ;;
+  esac
+}
+
+label_module_sysfile() {
+  _lm_f="$1"; _lm_rel="$2"
+  _lm_ctx=$(resolve_vfs_ctx "$_lm_rel" 0)
+  case "$_lm_rel" in
+    *.so) chmod 0644 "$_lm_f" 2>/dev/null || true ;;
+    */bin/*|*/xbin/*|*.sh) chmod 0755 "$_lm_f" 2>/dev/null || true ;;
+    *)
+      if [ -x "$_lm_f" ]; then chmod 0755 "$_lm_f" 2>/dev/null || true
+      else chmod 0644 "$_lm_f" 2>/dev/null || true; fi ;;
+  esac
+  chcon -h "$_lm_ctx" "$_lm_f" 2>/dev/null || chcon "$_lm_ctx" "$_lm_f" 2>/dev/null || true
 }
 
 emit_vfs_remove_rule() {
@@ -1017,9 +1069,7 @@ cleanup_vfs_stage() {
   fi
 }
 
-stage_vfs_file() {
-  _sf="$1"; _srel="$2"
-  [ -f "$_sf" ] && [ -n "$_srel" ] || return 1
+ensure_vfs_stage_root() {
   mkdir -p "$SU_STATE" 2>/dev/null || return 1
   chmod 0700 "$SU_STATE" 2>/dev/null || true
   _vd=$(cat "$VFS_STAGE_DIR_FILE" 2>/dev/null | tr -cd 'A-Za-z0-9')
@@ -1029,52 +1079,179 @@ stage_vfs_file() {
     printf '%s' "$_vd" > "$VFS_STAGE_DIR_FILE"
     chmod 0600 "$VFS_STAGE_DIR_FILE" 2>/dev/null || true
   fi
-  _vroot="/data/$_vd"
-  _sdst="${_vroot}${_srel}"
-  _sdir=$(dirname "$_sdst")
-  mkdir -p "$_sdir" 2>/dev/null || return 1
-  _cur="$_sdir"
+  _VFS_STAGE_ROOT="/data/$_vd"
+  return 0
+}
+
+prep_vfs_stage_parents() {
+  _pv_sdir="$1"
+  mkdir -p "$_pv_sdir" 2>/dev/null || return 1
+  _pv_cur="$_pv_sdir"
   while :; do
-    chown 0:0 "$_cur" 2>/dev/null || true
-    chmod 0711 "$_cur" 2>/dev/null || true
-    chcon u:object_r:system_file:s0 "$_cur" 2>/dev/null || true
-    [ "$_cur" = "$_vroot" ] && break
-    _next=$(dirname "$_cur")
-    [ "$_next" = "$_cur" ] || [ "$_next" = "/" ] && break
-    _cur="$_next"
+    chown 0:0 "$_pv_cur" 2>/dev/null || true
+    [ -d "$_pv_cur" ] && chmod 0711 "$_pv_cur" 2>/dev/null || true
+    chcon u:object_r:system_file:s0 "$_pv_cur" 2>/dev/null || true
+    [ "$_pv_cur" = "$_VFS_STAGE_ROOT" ] && break
+    _pv_nxt=$(dirname "$_pv_cur")
+    [ "$_pv_nxt" = "$_pv_cur" ] || [ "$_pv_nxt" = "/" ] && break
+    _pv_cur="$_pv_nxt"
   done
-  _ctx="u:object_r:system_file:s0"
-  _mode="0644"
-  case "$_srel" in
-    *.so) _ctx="u:object_r:system_lib_file:s0"; _mode="0644" ;;
-    */bin/*|*/xbin/*|*.sh) _mode="0755" ;;
-    *) [ -x "$_sf" ] && _mode="0755" ;;
+  return 0
+}
+
+is_stock_exists() {
+  _is_p="$1"
+  _is_al=""
+  case "$_is_p" in
+    /system/vendor/*|/system/product/*|/system/system_ext/*|/system/odm/*)
+      _is_al="/${_is_p#/system/}" ;;
+    /vendor/*|/product/*|/system_ext/*|/odm/*)
+      _is_al="/system${_is_p}" ;;
   esac
-  atomic_cp_if_changed "$_sf" "$_sdst" "$_mode" "$_ctx" >/dev/null 2>&1 || return 1
+  if [ "${_vfs_was_loaded:-0}" = "1" ] && [ -s "$VFS_PREV_NEW" ]; then
+    grep -qxF "$_is_p" "$VFS_PREV_NEW" 2>/dev/null && return 1
+    [ -n "$_is_al" ] && grep -qxF "$_is_al" "$VFS_PREV_NEW" 2>/dev/null && return 1
+  fi
+  [ -e "$_is_p" ] || [ -L "$_is_p" ] && return 0
+  [ -n "$_is_al" ] && { [ -e "$_is_al" ] || [ -L "$_is_al" ]; } && return 0
+  return 1
+}
+
+stage_vfs_file() {
+  _sf="$1"; _srel="$2"; _sctx="$3"
+  [ -f "$_sf" ] && [ -n "$_srel" ] || return 1
+  ensure_vfs_stage_root || return 1
+  _sdst="${_VFS_STAGE_ROOT}${_srel}"
+  _sdir=$(dirname "$_sdst")
+  prep_vfs_stage_parents "$_sdir" || return 1
+  _smode="0644"
+  case "$_srel" in
+    *.so) _smode="0644" ;;
+    */bin/*|*/xbin/*|*.sh) _smode="0755" ;;
+    *) [ -x "$_sf" ] && _smode="0755" ;;
+  esac
+  rm -L "$_sdst" 2>/dev/null || true
+  atomic_cp_if_changed "$_sf" "$_sdst" "$_smode" "$_sctx" >/dev/null 2>&1 || return 1
   chown 0:0 "$_sdst" 2>/dev/null || true
-  chmod "$_mode" "$_sdst" 2>/dev/null || true
-  chcon "$_ctx" "$_sdst" 2>/dev/null || true
+  chmod "$_smode" "$_sdst" 2>/dev/null || true
+  chcon "$_sctx" "$_sdst" 2>/dev/null || true
   printf '%s' "$_sdst"
   return 0
 }
 
-emit_vfs_file_rule() {
-  _f="$1"; _rel="$2"
-  [ "$(basename "$_f")" = ".replace" ] && return 0
-  label_module_sysfile "$_f" "$_rel"
-  _dst="$_f"
-  if _st=$(stage_vfs_file "$_f" "$_rel"); then
-    _dst="$_st"
+stage_vfs_symlink() {
+  _sl="$1"; _srel="$2"; _sctx="$3"
+  [ -L "$_sl" ] && [ -n "$_srel" ] || return 1
+  _slt=$(readlink "$_sl" 2>/dev/null)
+  [ -n "$_slt" ] || return 1
+  ensure_vfs_stage_root || return 1
+  _sdst="${_VFS_STAGE_ROOT}${_srel}"
+  _sdir=$(dirname "$_sdst")
+  prep_vfs_stage_parents "$_sdir" || return 1
+  rm -rf "$_sdst" 2>/dev/null || true
+  ln -sf "$_slt" "$_sdst" || return 1
+  chown -h 0:0 "$_sdst" 2>/dev/null || true
+  chcon -h "$_sctx" "$_sdst" 2>/dev/null || true
+  printf '%s' "$_sdst"
+  return 0
+}
+
+stage_vfs_new_dir() {
+  _drel="$1"; _dctx="$2"
+  [ -n "$_drel" ] || return 1
+  ensure_vfs_stage_root || return 1
+  _ddst="${_VFS_STAGE_ROOT}${_drel}"
+  _dpdir=$(dirname "$_ddst")
+  prep_vfs_stage_parents "$_dpdir" || return 1
+  mkdir -p "$_ddst" 2>/dev/null || return 1
+  chown 0:0 "$_ddst" 2>/dev/null || true
+  chmod 0755 "$_ddst" 2>/dev/null || true
+  chcon "$_dctx" "$_ddst" 2>/dev/null || true
+  printf '%s' "$_ddst"
+  return 0
+}
+
+emit_vfs_rule_with_aliases() {
+  _er="$1"; _ed="$2"; _ek="${3:-}"; _et="${4:-}"
+  if [ -n "$_et" ] && [ -n "$_ek" ]; then
+    printf '%s\t%s\t%s\t%s\n' "$_er" "$_ed" "$_ek" "$_et" >> "$VFS_RULES"
+  elif [ -n "$_ek" ]; then
+    printf '%s\t%s\t%s\n' "$_er" "$_ed" "$_ek" >> "$VFS_RULES"
+  else
+    printf '%s\t%s\n' "$_er" "$_ed" >> "$VFS_RULES"
   fi
-  printf '%s\t%s\n' "$_rel" "$_dst" >> "$VFS_RULES"
-  case "$_rel" in
+  case "$_ek" in
+    new|new_dir) printf '%s\n' "$_er" >> "$VFS_NEW_LIST" ;;
+  esac
+  case "$_er" in
     /system/product/*|/system/vendor/*|/system/system_ext/*|/system/odm/*)
-      printf '/%s\t%s\n' "${_rel#/system/}" "$_dst" >> "$VFS_RULES" ;;
+      _eal="/${_er#/system/}"
+      if [ -n "$_et" ] && [ -n "$_ek" ]; then printf '%s\t%s\t%s\t%s\n' "$_eal" "$_ed" "$_ek" "$_et" >> "$VFS_RULES"
+      elif [ -n "$_ek" ]; then printf '%s\t%s\t%s\n' "$_eal" "$_ed" "$_ek" >> "$VFS_RULES"
+      else printf '%s\t%s\n' "$_eal" "$_ed" >> "$VFS_RULES"; fi
+      case "$_ek" in
+        new|new_dir) printf '%s\n' "$_eal" >> "$VFS_NEW_LIST" ;;
+      esac ;;
     /product/*|/vendor/*|/system_ext/*|/odm/*)
-      printf '/system%s\t%s\n' "$_rel" "$_dst" >> "$VFS_RULES" ;;
+      _eal="/system${_er}"
+      if [ -n "$_et" ] && [ -n "$_ek" ]; then printf '%s\t%s\t%s\t%s\n' "$_eal" "$_ed" "$_ek" "$_et" >> "$VFS_RULES"
+      elif [ -n "$_ek" ]; then printf '%s\t%s\t%s\n' "$_eal" "$_ed" "$_ek" >> "$VFS_RULES"
+      else printf '%s\t%s\n' "$_eal" "$_ed" >> "$VFS_RULES"; fi
+      case "$_ek" in
+        new|new_dir) printf '%s\n' "$_eal" >> "$VFS_NEW_LIST" ;;
+      esac ;;
   esac
 }
 
+emit_vfs_dir_rule() {
+  _ed_dir="$1"; _ed_rel="$2"
+  case "$_ed_rel" in
+    ""|/|/system|/vendor|/product|/system_ext|/odm|/system/vendor|/system/product|/system/system_ext|/system/odm)
+      return 0 ;;
+  esac
+  is_stock_exists "$_ed_rel" && return 0
+  _ed_ctx=$(resolve_vfs_ctx "$_ed_rel" 1)
+  if _ed_dst=$(stage_vfs_new_dir "$_ed_rel" "$_ed_ctx"); then
+    emit_vfs_rule_with_aliases "$_ed_rel" "$_ed_dst" "new_dir"
+  fi
+}
+
+emit_vfs_file_rule() {
+  _eo_f="$1"; _eo_rel="$2"
+  [ "$(basename "$_eo_f")" = ".replace" ] && return 0
+  _eo_ctx=$(resolve_vfs_ctx "$_eo_rel" 0)
+  if [ -L "$_eo_f" ]; then
+    _eo_lt=$(readlink "$_eo_f" 2>/dev/null || true)
+    _eo_dst="$_eo_f"
+    if _eo_st=$(stage_vfs_symlink "$_eo_f" "$_eo_rel" "$_eo_ctx"); then
+      _eo_dst="$_eo_st"
+    fi
+    emit_vfs_rule_with_aliases "$_eo_rel" "$_eo_dst" "symlink" "$_eo_lt"
+    return 0
+  fi
+  [ -f "$_eo_f" ] || return 0
+  label_module_sysfile "$_eo_f" "$_eo_rel"
+  _eo_dst="$_eo_f"
+  if _eo_st=$(stage_vfs_file "$_eo_f" "$_eo_rel" "$_eo_ctx"); then
+    _eo_dst="$_eo_st"
+  fi
+  if is_stock_exists "$_eo_rel"; then
+    emit_vfs_rule_with_aliases "$_eo_rel" "$_eo_dst" ""
+  else
+    emit_vfs_rule_with_aliases "$_eo_rel" "$_eo_dst" "new"
+  fi
+}
+
+emit_vfs_tree() {
+  _et_mod="$1"; _et_root="$2"
+  [ -d "$_et_root" ] || return 0
+  find "$_et_root" -type d 2>/dev/null | while IFS= read -r _et_it; do
+    [ -n "$_et_it" ] && emit_vfs_dir_rule "$_et_it" "${_et_it#$_et_mod}"
+  done
+  find "$_et_root" \( -type f -o -type l \) 2>/dev/null | while IFS= read -r _et_it; do
+    [ -n "$_et_it" ] && emit_vfs_file_rule "$_et_it" "${_et_it#$_et_mod}"
+  done
+}
 cleanup_overlay() {
   if [ -f "$OVL_LIST" ]; then
     awk '{a[NR]=$0} END{for(i=NR;i>=1;i--) if(a[i]!="") print a[i]}' "$OVL_LIST" | while IFS= read -r mp; do
@@ -1187,9 +1364,7 @@ build_vfs_rules_only() {
     for part in system vendor product system_ext odm; do
       root="$d/$part"
       [ -d "$root" ] || continue
-      find "$root" -type f 2>/dev/null | while IFS= read -r f; do
-        [ -n "$f" ] && emit_vfs_file_rule "$f" "${f#$d}"
-      done
+      emit_vfs_tree "$d" "$root"
     done
   done
 }
@@ -1236,9 +1411,7 @@ FLIST
       for _cdir in "$d2/$_bp/$_bs" "$d2/system/$_bp/$_bs"; do
         [ "$_bp" = "system" ] && [ "$_cdir" = "$d2/system/$_bp/$_bs" ] && continue
         [ -d "$_cdir" ] || continue
-        find "$_cdir" -type f 2>/dev/null | while IFS= read -r f; do
-          [ -n "$f" ] && emit_vfs_file_rule "$f" "${f#$d2}"
-        done
+        emit_vfs_tree "$d2" "$_cdir"
       done
     done
   fi
@@ -1259,7 +1432,7 @@ apply_both_mounts() {
       [ -d "$d/$part" ] || continue
       for item in "$d/$part"/*; do
         [ -e "$item" ] || [ -L "$item" ] || continue
-        if [ -f "$item" ]; then
+        if [ -f "$item" ] || [ -L "$item" ]; then
           emit_vfs_file_rule "$item" "${item#$d}"
           continue
         fi
@@ -1270,7 +1443,7 @@ apply_both_mounts() {
             vendor|product|system_ext|odm)
               for sub2 in "$item"/*; do
                 [ -e "$sub2" ] || [ -L "$sub2" ] || continue
-                if [ -f "$sub2" ]; then
+                if [ -f "$sub2" ] || [ -L "$sub2" ]; then
                   emit_vfs_file_rule "$sub2" "${sub2#$d}"
                 elif [ -d "$sub2" ]; then
                   handle_both_subdir "$sname" "$(basename "$sub2")"
@@ -1595,6 +1768,10 @@ apply_vfs_if_needed() {
     return 0
   fi
 
+  _vfs_was_loaded=0
+  lsmod 2>/dev/null | grep -q '^rs_vfs ' && _vfs_was_loaded=1
+  cp -f "$VFS_NEW_LIST" "$VFS_PREV_NEW" 2>/dev/null || : > "$VFS_PREV_NEW"
+  : > "$VFS_NEW_LIST"
   : > "$VFS_RULES"
   case "$vmode" in
     overlay)
@@ -1618,6 +1795,12 @@ apply_vfs_if_needed() {
     _d2o_need_clean=1
   fi
 
+  if [ -f "$VFS_STAGE_DIR_FILE" ]; then
+    _vd_chk=$(cat "$VFS_STAGE_DIR_FILE" 2>/dev/null | tr -cd 'A-Za-z0-9')
+    if [ -n "$_vd_chk" ] && ! grep -q "/data/$_vd_chk/" "$VFS_RULES" 2>/dev/null; then
+      cleanup_vfs_stage
+    fi
+  fi
   [ -f "$PAYLOAD/extra.rules" ] || flatten_sepolicy "$PAYLOAD/extra.rules"
   _ovl_devs=""
   if [ -s "$OVL_LIST" ]; then

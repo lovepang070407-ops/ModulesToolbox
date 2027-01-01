@@ -49,6 +49,12 @@
 #ifndef __NR_fstatfs
 #define __NR_fstatfs 44
 #endif
+#ifndef __NR_getdents64
+#define __NR_getdents64 61
+#endif
+#ifndef __NR_readlinkat
+#define __NR_readlinkat 78
+#endif
 #include <linux/string.h>
 #include <linux/err.h>
 #include <linux/ptrace.h>
@@ -92,13 +98,12 @@
 #include "symtab.h"
 
 #define RS_VFS_MAX_PATH       384
-#define RS_VFS_MAX_RULES      2048
-#define RS_VFS_HASH_SIZE      1024
-#define RS_VFS_HASH_MASK      (RS_VFS_HASH_SIZE - 1)
-#define RS_VFS_MAX_FILE       (1024 * 1024)
-#define RS_VFS_MAX_RM_DIRS    256
+#define RS_VFS_MAX_FILE       (4 * 1024 * 1024)
 #define RS_RULE_EXEC_ONLY     (1U << 0)
 #define RS_RULE_REMOVE        (1U << 1)
+#define RS_RULE_NEW_FILE      (1U << 2)
+#define RS_RULE_NEW_DIR       (1U << 3)
+#define RS_RULE_SYMLINK       (1U << 4)
 
 #define RS_HIDE_MAX_NAME      64
 #define RS_HIDE_MAX_TYPES     256
@@ -109,9 +114,7 @@
 #define RS_SU_MAX_UIDS        512
 #define RS_PRIO_USER          2
 #define RS_IOPRIO_WHO_USER    3
-#define RS_KSTAT_MAX          2048
-#define RS_KSTAT_HASH_SIZE    1024
-#define RS_KSTAT_HASH_MASK    (RS_KSTAT_HASH_SIZE - 1)
+#define RS_KSTAT_MIN_BUCKETS  256
 #define RS_MOUNT_HIDE_MAX     64
 #define RS_SWA_MAX_RULES      2048
 #define RS_SWA_HASH_SIZE      256
@@ -275,10 +278,12 @@ static __always_inline void rs_inflight_exit(atomic_long_t *c)
 DEFINE_PER_CPU(unsigned long, pcpu_hit_se);
 
 struct rs_vfs_rule {
-char src[RS_VFS_MAX_PATH];
-char dst[RS_VFS_MAX_PATH];
+u32 src_off;
+u32 dst_off;
+u32 link_off;
 u16 src_len;
 u16 dst_len;
+u16 link_len;
 u8 flags;
 u32 hash;
 unsigned long dst_ino;
@@ -287,9 +292,11 @@ struct rs_vfs_rule *next;
 };
 
 struct rs_vfs_rm_dir {
-char path[RS_VFS_MAX_PATH];
+u32 path_off;
 u16 len;
 u8 children_only;
+u32 hash;
+struct rs_vfs_rm_dir *next;
 };
 
 struct rs_hide_type {
@@ -425,12 +432,90 @@ static DEFINE_MUTEX(g_su_cfg_mutex);
 static bool g_module_ready;
 
 static struct rs_vfs_rule *g_pool;
-static struct rs_vfs_rule *g_buckets[RS_VFS_HASH_SIZE];
+static struct rs_vfs_rule **g_buckets;
+static u32 g_rule_cap;
+static u32 g_hash_mask;
 static int g_rule_count;
 static int g_open_rule_count;
 static int g_skipped_count;
 static struct rs_vfs_rm_dir *g_rm_dirs;
+static struct rs_vfs_rm_dir **g_rm_buckets;
+static u32 g_rm_dir_cap;
+static u32 g_rm_mask;
 static int g_rm_dir_count;
+static char *g_str_arena;
+static size_t g_str_arena_cap;
+static size_t g_str_arena_used;
+
+static inline const char *rs_rule_src(const struct rs_vfs_rule *r)
+{
+	return g_str_arena + r->src_off;
+}
+
+static inline const char *rs_rule_dst(const struct rs_vfs_rule *r)
+{
+	return r->dst_len ? (g_str_arena + r->dst_off) : "";
+}
+
+static inline const char *rs_rule_link(const struct rs_vfs_rule *r)
+{
+	return r->link_len ? (g_str_arena + r->link_off) : "";
+}
+
+struct rs_dirent64 {
+	u64 d_ino;
+	s64 d_off;
+	unsigned short d_reclen;
+	unsigned char d_type;
+	char d_name[];
+};
+
+struct rs_dir_add {
+	u32 name_off;
+	u16 name_len;
+	u8 d_type;
+	u64 d_ino;
+	struct rs_dir_add *next;
+};
+
+struct rs_dir_mod {
+	u64 dir_dev;
+	u64 dir_ino;
+	u64 self_spoof_ino;
+	u64 parent_spoof_ino;
+	u32 dir_off;
+	u16 dir_len;
+	u8 wipe_stock;
+	u8 is_staged_new_dir;
+	u32 add_count;
+	struct rs_dir_add *adds;
+	struct rs_dir_mod *next;
+};
+
+#define RS_GD_STATE_SLOTS 64
+struct rs_gd_state {
+	const struct file *filp;
+	u32 next_idx;
+	u64 seq;
+};
+
+static inline const char *rs_rm_dir_path(const struct rs_vfs_rm_dir *d)
+{
+	return g_str_arena + d->path_off;
+}
+
+static bool rs_arena_strdup(const char *str, size_t len, u32 *off_out)
+{
+	size_t need = len + 1;
+
+	if (!g_str_arena || need > g_str_arena_cap ||
+	    g_str_arena_used > g_str_arena_cap - need)
+		return false;
+	memcpy(g_str_arena + g_str_arena_used, str, need);
+	*off_out = (u32)g_str_arena_used;
+	g_str_arena_used += need;
+	return true;
+}
 
 static struct rs_hide_type *g_hide_pool;
 static struct rs_hide_type *g_hide_buckets[RS_HIDE_HASH_SIZE];
@@ -497,8 +582,26 @@ static struct rs_swa_attr_exc *g_swa_exc_pool;
 static struct rs_swa_attr_exc *g_swa_exc_buckets[RS_SWA_EXC_HASH_SZ];
 static int g_swa_exc_count;
 static struct rs_kstat_entry *g_kstat_pool;
-static struct rs_kstat_entry *g_kstat_buckets[RS_KSTAT_HASH_SIZE];
+static struct rs_kstat_entry **g_kstat_buckets;
+static u32 g_kstat_cap;
+static u32 g_kstat_mask;
 static int g_kstat_count;
+static struct rs_dir_mod *g_dir_pool;
+static struct rs_dir_mod **g_dir_buckets;
+static struct rs_dir_add *g_dir_add_pool;
+static char *g_dir_arena;
+static size_t g_dir_arena_cap;
+static size_t g_dir_arena_used;
+static u32 g_dir_cap;
+static u32 g_dir_mask;
+static u32 g_dir_add_cap;
+static int g_dir_count;
+static int g_dir_add_count;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+static DEFINE_SPINLOCK(g_gd_state_lock);
+static struct rs_gd_state g_gd_states[RS_GD_STATE_SLOTS];
+static u64 g_gd_seq;
+#endif
 static struct rs_mount_hide *g_mount_hides;
 static int g_mount_hide_count;
 
@@ -564,6 +667,8 @@ static bool sct_open_active;
 static bool sct_open2_active;
 static bool sct_sfs_active;
 static bool sct_fsfs_active;
+static bool sct_gd64_active;
+static bool sct_rl_active;
 static bool mnt_ops_active;
 static bool g_prio_fast_gp;
 static bool g_prio_fast_sp;
@@ -575,8 +680,10 @@ static bool g_prio_fast_io;
 #define RS_SCT_IO    (1U << 4)
 #define RS_SCT_STAT  (1U << 5)
 #define RS_SCT_OPEN  (1U << 6)
-#define RS_SCT_STATFS (1U << 7)
-#define RS_SCT_ALL   0xffU
+#define RS_SCT_STATFS   (1U << 7)
+#define RS_SCT_GETDENTS (1U << 8)
+#define RS_SCT_READLINK (1U << 9)
+#define RS_SCT_ALL      0x3ffU
 static unsigned int sct_mask = RS_SCT_ALL;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 typedef long (*rs_syscall_fn)(const struct pt_regs *);
@@ -612,6 +719,11 @@ static rs_syscall_fn *g_sct_sfs_slot;
 static rs_syscall_fn orig_sys_sfs;
 static rs_syscall_fn *g_sct_fsfs_slot;
 static rs_syscall_fn orig_sys_fsfs;
+static rs_syscall_fn *g_sct_gd64_slot;
+static rs_syscall_fn orig_sys_gd64;
+static rs_syscall_fn *g_sct_rl_slot;
+static rs_syscall_fn orig_sys_rl;
+static __maybe_unused const struct rs_kstat_entry *rs_rl_match_proc_target(int dfd, const char __user *upath);
 typedef int (*rs_seq_show_fn)(struct seq_file *m, void *v);
 static rs_seq_show_fn *g_mounts_show_slot;
 static rs_seq_show_fn orig_m_show;
@@ -1274,6 +1386,39 @@ return true;
 return false;
 }
 
+static bool rs_match_rm_dir(const char *norm, size_t nlen)
+{
+	u32 h = 0x811c9dc5U;
+	size_t i;
+
+	if (likely(!g_rm_buckets || g_rm_dir_count <= 0))
+		return false;
+	for (i = 0; i < nlen; i++) {
+		if (i > 1 && norm[i] == '/') {
+			const struct rs_vfs_rm_dir *d;
+
+			for (d = g_rm_buckets[h & g_rm_mask]; d; d = d->next) {
+				if (d->hash == h && d->len == i &&
+				    memcmp(norm, rs_rm_dir_path(d), i) == 0)
+					return true;
+			}
+		}
+		h ^= (u8)norm[i];
+		h *= 0x01000193U;
+	}
+	if (nlen > 1) {
+		const struct rs_vfs_rm_dir *d;
+
+		for (d = g_rm_buckets[h & g_rm_mask]; d; d = d->next) {
+			if (d->hash == h && d->len == nlen &&
+			    !d->children_only &&
+			    memcmp(norm, rs_rm_dir_path(d), nlen) == 0)
+				return true;
+		}
+	}
+	return false;
+}
+
 static void rs_try_redirect_norm(struct filename *fn, const char *norm, size_t nlen,
  atomic_t *counter, bool is_exec)
 {
@@ -1288,10 +1433,10 @@ return;
 
 h = rs_fnv1a_bounded(norm, nlen, &dummy);
 
-if (g_pool && g_rule_count > 0) {
-for (r = g_buckets[h & RS_VFS_HASH_MASK]; r; r = r->next) {
+if (g_buckets && g_rule_count > 0) {
+for (r = g_buckets[h & g_hash_mask]; r; r = r->next) {
 if (r->hash == h && r->src_len == nlen &&
-    memcmp(norm, r->src, nlen) == 0) {
+    memcmp(norm, rs_rule_src(r), nlen) == 0) {
 if (!is_exec && (r->flags & RS_RULE_EXEC_ONLY))
 return;
 if (r->flags & RS_RULE_REMOVE) {
@@ -1317,7 +1462,7 @@ rcu_read_unlock();
 if (is_self)
 return;
 }
-if (rs_write_fn_target(fn, r->dst, r->dst_len))
+if (rs_write_fn_target(fn, rs_rule_dst(r), r->dst_len))
 atomic_inc(counter);
 }
 return;
@@ -1325,29 +1470,41 @@ return;
 }
 }
 
-if (g_rm_dirs && g_rm_dir_count > 0) {
-int i;
-
-for (i = 0; i < g_rm_dir_count; i++) {
-const struct rs_vfs_rm_dir *d = &g_rm_dirs[i];
-
-if (nlen < d->len)
-continue;
-if (nlen == d->len) {
-if (!d->children_only && memcmp(norm, d->path, d->len) == 0) {
+if (rs_match_rm_dir(norm, nlen)) {
 if (rs_write_fn_target(fn, rs_nonexist_path,
        sizeof(rs_nonexist_path) - 1))
 atomic_inc(counter);
-return;
-}
-} else if (norm[d->len] == '/' && memcmp(norm, d->path, d->len) == 0) {
-if (rs_write_fn_target(fn, rs_nonexist_path,
-       sizeof(rs_nonexist_path) - 1))
-atomic_inc(counter);
-return;
 }
 }
-}
+
+static const struct rs_vfs_rule *rs_vfs_lookup_rule_norm(const char *norm, size_t nlen,
+							  bool *is_remove_out)
+{
+	u32 h;
+	struct rs_vfs_rule *r;
+	size_t dummy = 0;
+
+	*is_remove_out = false;
+	if (!norm || nlen == 0 || nlen >= RS_VFS_MAX_PATH || norm[0] != '/')
+		return NULL;
+	h = rs_fnv1a_bounded(norm, nlen, &dummy);
+	if (g_buckets && g_open_rule_count > 0) {
+		for (r = g_buckets[h & g_hash_mask]; r; r = r->next) {
+			if (r->hash == h && r->src_len == nlen &&
+			    memcmp(norm, rs_rule_src(r), nlen) == 0) {
+				if (r->flags & RS_RULE_EXEC_ONLY)
+					return NULL;
+				if (r->flags & RS_RULE_REMOVE) {
+					*is_remove_out = true;
+					return NULL;
+				}
+				return r;
+			}
+		}
+	}
+	if (rs_match_rm_dir(norm, nlen))
+		*is_remove_out = true;
+	return NULL;
 }
 
 static inline bool rs_uid_in_hide_cfg(const struct rs_hide_uid_cfg *cfg, u32 uid)
@@ -4040,59 +4197,13 @@ struct rs_open_how_min {
 	u64 resolve;
 };
 
-static const char *rs_vfs_lookup_norm(const char *norm, size_t nlen, bool *is_remove_out)
-{
-	u32 h;
-	struct rs_vfs_rule *r;
-	size_t dummy = 0;
-
-	*is_remove_out = false;
-	if (!norm || nlen == 0 || nlen >= RS_VFS_MAX_PATH || norm[0] != '/')
-		return NULL;
-	h = rs_fnv1a_bounded(norm, nlen, &dummy);
-	if (g_pool && g_open_rule_count > 0) {
-		for (r = g_buckets[h & RS_VFS_HASH_MASK]; r; r = r->next) {
-			if (r->hash == h && r->src_len == nlen &&
-			    memcmp(norm, r->src, nlen) == 0) {
-				if (r->flags & RS_RULE_EXEC_ONLY)
-					return NULL;
-				if (r->flags & RS_RULE_REMOVE) {
-					*is_remove_out = true;
-					return NULL;
-				}
-				return r->dst;
-			}
-		}
-	}
-	if (g_rm_dirs && g_rm_dir_count > 0) {
-		int i;
-
-		for (i = 0; i < g_rm_dir_count; i++) {
-			const struct rs_vfs_rm_dir *d = &g_rm_dirs[i];
-
-			if (nlen < d->len) continue;
-			if (nlen == d->len) {
-				if (!d->children_only && memcmp(norm, d->path, d->len) == 0) {
-					*is_remove_out = true;
-					return NULL;
-				}
-			} else if (norm[d->len] == '/' && memcmp(norm, d->path, d->len) == 0) {
-				*is_remove_out = true;
-				return NULL;
-			}
-		}
-	}
-	return NULL;
-}
-
-static __maybe_unused noinline const char *rs_vfs_match_long_user(int dfd,
-								  const char __user *upath,
-								  bool *is_remove_out)
+static __maybe_unused noinline const struct rs_vfs_rule *
+rs_vfs_match_long_rule_user(int dfd, const char __user *upath, bool *is_remove_out)
 {
 	char *lbuf, *full = NULL;
 	char dir_buf[RS_VFS_MAX_PATH];
 	char norm[RS_VFS_MAX_PATH];
-	const char *ret = NULL;
+	const struct rs_vfs_rule *ret = NULL;
 	long copied;
 	size_t nlen;
 
@@ -4131,15 +4242,15 @@ static __maybe_unused noinline const char *rs_vfs_match_long_user(int dfd,
 		nlen = rs_normalize_abs_path(full, norm, sizeof(norm));
 	}
 	if (nlen > 0)
-		ret = rs_vfs_lookup_norm(norm, nlen, is_remove_out);
+		ret = rs_vfs_lookup_rule_norm(norm, nlen, is_remove_out);
 out:
 	kvfree(full);
 	kvfree(lbuf);
 	return ret;
 }
 
-static __maybe_unused noinline const char *rs_vfs_match_user(int dfd, const char __user *upath,
-							     bool *is_remove_out)
+static __maybe_unused noinline const struct rs_vfs_rule *
+rs_vfs_match_rule_user(int dfd, const char __user *upath, bool *is_remove_out)
 {
 	char raw[RS_VFS_MAX_PATH];
 	char norm[RS_VFS_MAX_PATH];
@@ -4153,12 +4264,20 @@ static __maybe_unused noinline const char *rs_vfs_match_user(int dfd, const char
 	if (copied <= 0)
 		return NULL;
 	if (unlikely(copied >= (long)sizeof(raw) - 1))
-		return rs_vfs_match_long_user(dfd, upath, is_remove_out);
+		return rs_vfs_match_long_rule_user(dfd, upath, is_remove_out);
 	raw[copied] = '\0';
 	nlen = rs_resolve_fn_norm(dfd, raw, norm, sizeof(norm));
 	if (nlen == 0)
 		return NULL;
-	return rs_vfs_lookup_norm(norm, nlen, is_remove_out);
+	return rs_vfs_lookup_rule_norm(norm, nlen, is_remove_out);
+}
+
+static __maybe_unused inline const char *rs_vfs_match_user(int dfd, const char __user *upath,
+							    bool *is_remove_out)
+{
+	const struct rs_vfs_rule *r = rs_vfs_match_rule_user(dfd, upath, is_remove_out);
+
+	return r ? rs_rule_dst(r) : NULL;
 }
 
 static __maybe_unused noinline long rs_vfs_fa_cold(const struct pt_regs *regs, bool *handled)
@@ -4558,19 +4677,71 @@ if (!sct_open_active &&
 	}
 }
 
+struct rs_uapi_statfs {
+	long f_type;
+	long f_bsize;
+	u64 f_blocks;
+	u64 f_bfree;
+	u64 f_bavail;
+	u64 f_files;
+	u64 f_ffree;
+	__kernel_fsid_t f_fsid;
+	long f_namelen;
+	long f_frsize;
+	long f_flags;
+	long f_spare[4];
+};
+
+static inline void rs_fill_uapi_statfs(struct rs_uapi_statfs *st,
+				       const struct rs_kstatfs_spoof *sf)
+{
+	st->f_type = sf->f_type;
+	st->f_bsize = sf->f_bsize;
+	st->f_blocks = sf->f_blocks;
+	st->f_bfree = sf->f_bfree;
+	st->f_bavail = sf->f_bavail;
+	st->f_files = sf->f_files;
+	st->f_ffree = sf->f_ffree;
+	st->f_fsid = sf->f_fsid;
+	st->f_namelen = sf->f_namelen;
+	st->f_frsize = sf->f_frsize;
+	st->f_flags = sf->f_flags;
+}
+
 static __maybe_unused noinline long rs_vfs_sfs_cold(const struct pt_regs *regs, bool *handled)
 {
 	const char __user *upath = (const char __user *)regs->regs[0];
+	void __user *ubuf = (void __user *)regs->regs[1];
+	const struct rs_vfs_rule *r;
 	bool is_rm = false;
 
 	*handled = false;
 	if (!upath)
 		return 0;
-	(void)rs_vfs_match_user(AT_FDCWD, upath, &is_rm);
+	r = rs_vfs_match_rule_user(AT_FDCWD, upath, &is_rm);
 	if (is_rm) {
 		*handled = true;
 		atomic_inc(&hit_lookup);
 		return -ENOENT;
+	}
+	if (r && (r->flags & (RS_RULE_NEW_FILE | RS_RULE_NEW_DIR)) &&
+	    r->dst_ino && ubuf && g_kstat_count > 0) {
+		const struct rs_kstat_entry *ks =
+			rs_kstat_lookup((u64)new_encode_dev(r->dst_dev), (u64)r->dst_ino);
+
+		if (ks && ks->kfs.valid) {
+			struct rs_uapi_statfs st;
+
+			*handled = true;
+			if (!access_ok(ubuf, sizeof(st)))
+				return -EFAULT;
+			memset(&st, 0, sizeof(st));
+			rs_fill_uapi_statfs(&st, &ks->kfs);
+			if (copy_to_user(ubuf, &st, sizeof(st)) != 0)
+				return -EFAULT;
+			atomic_inc(&hit_lookup);
+			return 0;
+		}
 	}
 	return 0;
 }
@@ -4621,21 +4792,6 @@ static void rs_try_install_sct_statfs_hook(void)
 		pr_info("rs_vfs: sct_sfs active!\n");
 	}
 }
-
-struct rs_uapi_statfs {
-	long f_type;
-	long f_bsize;
-	u64 f_blocks;
-	u64 f_bfree;
-	u64 f_bavail;
-	u64 f_files;
-	u64 f_ffree;
-	__kernel_fsid_t f_fsid;
-	long f_namelen;
-	long f_frsize;
-	long f_flags;
-	long f_spare[4];
-};
 
 static const struct rs_kstatfs_spoof *rs_lookup_fd_kfs(unsigned int target_fd)
 {
@@ -4745,6 +4901,389 @@ static void rs_try_install_sct_fstatfs_hook(void)
 			       &orig_sys_fsfs, &g_sct_fsfs_slot)) {
 		sct_fsfs_active = true;
 		pr_info("rs_vfs: sct_fsfs active!\n");
+	}
+}
+
+static inline const struct rs_dir_mod *rs_dir_mod_lookup(u64 enc_dev, u64 ino)
+{
+	const struct rs_dir_mod *dm;
+	u64 v;
+	u32 b;
+
+	if (likely(!g_dir_buckets || g_dir_count <= 0))
+		return NULL;
+	v = ino ^ (enc_dev * 0x9e3779b97f4a7c15ULL);
+	v ^= v >> 32;
+	v *= 0xff51afd7ed558ccdULL;
+	b = (u32)((v ^ (v >> 32)) & g_dir_mask);
+	for (dm = g_dir_buckets[b]; dm; dm = dm->next) {
+		if (dm->dir_ino == ino && dm->dir_dev == enc_dev)
+			return dm;
+	}
+	return NULL;
+}
+
+static const struct rs_dir_mod *rs_get_fd_dir_mod(unsigned int target_fd,
+						   const struct file **filp_out)
+{
+	struct files_struct *files;
+	struct fdtable *fdt;
+	struct file *f = NULL;
+	const struct rs_dir_mod *dm = NULL;
+
+	*filp_out = NULL;
+	if (!in_task() || !current->files || !g_dir_buckets || g_dir_count <= 0)
+		return NULL;
+	files = current->files;
+	spin_lock(&files->file_lock);
+	fdt = files_fdtable(files);
+	if (target_fd < fdt->max_fds)
+		f = rcu_dereference_protected(fdt->fd[target_fd],
+					      lockdep_is_held(&files->file_lock));
+	if (f) {
+		struct inode *in = file_inode(f);
+
+		if (in && in->i_sb && S_ISDIR(in->i_mode)) {
+			dm = rs_dir_mod_lookup((u64)new_encode_dev(in->i_sb->s_dev),
+					       (u64)in->i_ino);
+			if (dm)
+				*filp_out = f;
+		}
+	}
+	spin_unlock(&files->file_lock);
+	return dm;
+}
+
+static u32 rs_gd_state_get(const struct file *filp)
+{
+	unsigned long flags;
+	u32 idx = 0;
+	int i;
+
+	spin_lock_irqsave(&g_gd_state_lock, flags);
+	for (i = 0; i < RS_GD_STATE_SLOTS; i++) {
+		if (g_gd_states[i].filp == filp) {
+			idx = g_gd_states[i].next_idx;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&g_gd_state_lock, flags);
+	return idx;
+}
+
+static void rs_gd_state_set(const struct file *filp, u32 next_idx)
+{
+	unsigned long flags;
+	int i, free_i = -1, lru_i = 0;
+	u64 min_seq = ~0ULL;
+
+	spin_lock_irqsave(&g_gd_state_lock, flags);
+	for (i = 0; i < RS_GD_STATE_SLOTS; i++) {
+		if (g_gd_states[i].filp == filp) {
+			if (next_idx == 0) {
+				g_gd_states[i].filp = NULL;
+				g_gd_states[i].next_idx = 0;
+			} else {
+				g_gd_states[i].next_idx = next_idx;
+				g_gd_states[i].seq = ++g_gd_seq;
+			}
+			spin_unlock_irqrestore(&g_gd_state_lock, flags);
+			return;
+		}
+		if (!g_gd_states[i].filp && free_i < 0)
+			free_i = i;
+		else if (g_gd_states[i].filp && g_gd_states[i].seq < min_seq) {
+			min_seq = g_gd_states[i].seq;
+			lru_i = i;
+		}
+	}
+	if (next_idx != 0) {
+		int slot = (free_i >= 0) ? free_i : lru_i;
+
+		g_gd_states[slot].filp = filp;
+		g_gd_states[slot].next_idx = next_idx;
+		g_gd_states[slot].seq = ++g_gd_seq;
+	}
+	spin_unlock_irqrestore(&g_gd_state_lock, flags);
+}
+
+static bool rs_gd_child_is_hidden(const struct rs_dir_mod *dm, const char *name, size_t nlen)
+{
+	char full[RS_VFS_MAX_PATH];
+	size_t flen;
+	bool is_rm = false;
+
+	if (dm->wipe_stock)
+		return true;
+	if (!dm->dir_len || dm->dir_len + 1 + nlen >= sizeof(full))
+		return false;
+	memcpy(full, g_dir_arena + dm->dir_off, dm->dir_len);
+	if (dm->dir_len == 1 && full[0] == '/') {
+		memcpy(full + 1, name, nlen + 1);
+		flen = 1 + nlen;
+	} else {
+		full[dm->dir_len] = '/';
+		memcpy(full + dm->dir_len + 1, name, nlen + 1);
+		flen = dm->dir_len + 1 + nlen;
+	}
+	(void)rs_vfs_lookup_rule_norm(full, flen, &is_rm);
+	return is_rm;
+}
+
+static __maybe_unused noinline long rs_gd64_handle(const struct pt_regs *regs,
+						   const struct rs_dir_mod *dm,
+						   const struct file *filp)
+{
+	void __user *ubuf = (void __user *)regs->regs[1];
+	unsigned int count = (unsigned int)regs->regs[2];
+	char *kbuf;
+	size_t kbuf_cap;
+	long rv = 0;
+	int retry;
+
+	if (!ubuf || count < 24)
+		return orig_sys_gd64(regs);
+
+	kbuf_cap = min_t(size_t, count, 65536U);
+	kbuf = kvmalloc(kbuf_cap, GFP_KERNEL);
+	if (!kbuf)
+		return orig_sys_gd64(regs);
+
+	for (retry = 0; retry < 64; retry++) {
+		long off = 0, out_len = 0;
+
+		rv = orig_sys_gd64(regs);
+		if (rv < 0)
+			goto out;
+		if (rv == 0) {
+			if (dm->add_count > 0) {
+				u32 idx = rs_gd_state_get(filp);
+				u32 cur = 0;
+				const struct rs_dir_add *a;
+
+				if (idx < dm->add_count) {
+					for (a = dm->adds; a; a = a->next, cur++) {
+						unsigned short reclen;
+						struct rs_dirent64 *de;
+
+						if (cur < idx)
+							continue;
+						reclen = (unsigned short)ALIGN(19 + a->name_len + 1, 8);
+						if ((size_t)out_len + reclen > kbuf_cap) {
+							if (out_len == 0) {
+								rv = -EINVAL;
+								goto out;
+							}
+							break;
+						}
+						de = (struct rs_dirent64 *)(kbuf + out_len);
+						memset(de, 0, reclen);
+						de->d_ino = a->d_ino;
+						de->d_off = (s64)(0x7000000000000000LL + (s64)cur + 1);
+						de->d_reclen = reclen;
+						de->d_type = a->d_type;
+						memcpy(de->d_name, g_dir_arena + a->name_off, a->name_len + 1);
+						out_len += reclen;
+						idx = cur + 1;
+					}
+					rs_gd_state_set(filp, idx);
+					if (out_len > 0) {
+						if (copy_to_user(ubuf, kbuf, (size_t)out_len) != 0)
+							rv = -EFAULT;
+						else
+							rv = out_len;
+						goto out;
+					}
+				}
+			}
+			rv = 0;
+			goto out;
+		}
+
+		if (dm->add_count > 0)
+			rs_gd_state_set(filp, 0);
+		if ((size_t)rv > kbuf_cap)
+			goto out;
+		if (copy_from_user(kbuf, ubuf, (size_t)rv) != 0) {
+			rv = -EFAULT;
+			goto out;
+		}
+
+		while (off < rv) {
+			struct rs_dirent64 *de = (struct rs_dirent64 *)(kbuf + off);
+			unsigned short rlen = de->d_reclen;
+			size_t nlen;
+			bool is_dot, is_dotdot;
+
+			if (rlen < 20 || off + rlen > rv)
+				break;
+			nlen = strnlen(de->d_name, rlen - 19);
+			is_dot = (nlen == 1 && de->d_name[0] == '.');
+			is_dotdot = (nlen == 2 && de->d_name[0] == '.' && de->d_name[1] == '.');
+
+			if (is_dot || is_dotdot) {
+				if (dm->is_staged_new_dir) {
+					if (is_dot && dm->self_spoof_ino)
+						de->d_ino = dm->self_spoof_ino;
+					else if (is_dotdot && dm->parent_spoof_ino)
+						de->d_ino = dm->parent_spoof_ino;
+				}
+			} else {
+				if (rs_gd_child_is_hidden(dm, de->d_name, nlen)) {
+					off += rlen;
+					continue;
+				}
+				if (dm->is_staged_new_dir && READ_ONCE(spoof_stat) &&
+				    g_kstat_count > 0) {
+					const struct rs_kstat_entry *ks =
+						rs_kstat_lookup(dm->dir_dev, de->d_ino);
+					if (ks && ks->spoof_ino)
+						de->d_ino = ks->spoof_ino;
+				}
+			}
+
+			if (out_len != off)
+				memmove(kbuf + out_len, kbuf + off, rlen);
+			out_len += rlen;
+			off += rlen;
+		}
+
+		if (out_len > 0) {
+			if (copy_to_user(ubuf, kbuf, (size_t)out_len) != 0)
+				rv = -EFAULT;
+			else
+				rv = out_len;
+			goto out;
+		}
+	}
+	rv = 0;
+out:
+	kvfree(kbuf);
+	return rv;
+}
+
+static __maybe_unused noinline long rs_hook_sys_getdents64(const struct pt_regs *regs)
+{
+	atomic_long_t *inf = rs_inflight_enter();
+	const struct file *filp = NULL;
+	const struct rs_dir_mod *dm = NULL;
+	long rv;
+
+	if (unlikely(regs && g_dir_count > 0))
+		dm = rs_get_fd_dir_mod((unsigned int)regs->regs[0], &filp);
+	if (unlikely(dm))
+		rv = rs_gd64_handle(regs, dm, filp);
+	else
+		rv = orig_sys_gd64(regs);
+	rs_inflight_exit(inf);
+	return rv;
+}
+
+static __maybe_unused noinline long rs_hook_sys_readlinkat(const struct pt_regs *regs)
+{
+	atomic_long_t *inf = rs_inflight_enter();
+	long rv;
+
+	if (unlikely(READ_ONCE(hide_zw) && regs &&
+		     rs_zw_should_block_user((int)regs->regs[0],
+					     (const char __user *)regs->regs[1]))) {
+		rs_inflight_exit(inf);
+		return -ENOENT;
+	}
+	if (unlikely(READ_ONCE(g_vfs_sct_active) && regs)) {
+		bool is_rm = false;
+		const struct rs_vfs_rule *r =
+			rs_vfs_match_rule_user((int)regs->regs[0],
+					       (const char __user *)regs->regs[1],
+					       &is_rm);
+
+		if (is_rm) {
+			rs_inflight_exit(inf);
+			return -ENOENT;
+		}
+		if (r && (r->flags & RS_RULE_SYMLINK) && r->link_len > 0) {
+			char __user *ubuf = (char __user *)regs->regs[2];
+			int bufsiz = (int)regs->regs[3];
+
+			if (!ubuf || bufsiz <= 0) {
+				rs_inflight_exit(inf);
+				return -EINVAL;
+			}
+			{
+				size_t wlen = min_t(size_t, r->link_len, (size_t)bufsiz);
+
+				if (!access_ok(ubuf, wlen) ||
+				    copy_to_user(ubuf, rs_rule_link(r), wlen) != 0) {
+					rs_inflight_exit(inf);
+					return -EFAULT;
+				}
+				atomic_inc(&hit_lookup);
+				rs_inflight_exit(inf);
+				return (long)wlen;
+			}
+		}
+	}
+	rv = orig_sys_rl(regs);
+	if (unlikely(rv > 0 && regs && READ_ONCE(spoof_stat) &&
+		     g_kstat_count > 0 && in_task() && current->mm)) {
+		const struct rs_kstat_entry *ks =
+			rs_rl_match_proc_target((int)regs->regs[0],
+						(const char __user *)regs->regs[1]);
+		if (ks && ks->orig_src_len > 0) {
+			char __user *ubuf = (char __user *)regs->regs[2];
+			int bufsiz = (int)regs->regs[3];
+
+			if (ubuf && bufsiz > 0) {
+				size_t wlen = min_t(size_t, ks->orig_src_len, (size_t)bufsiz);
+
+				if (access_ok(ubuf, wlen) &&
+				    copy_to_user(ubuf, ks->orig_src, wlen) == 0) {
+					rv = (long)wlen;
+					atomic_inc(&hit_kstat);
+				}
+			}
+		}
+	}
+	rs_inflight_exit(inf);
+	return rv;
+}
+
+static __maybe_unused rs_syscall_fn rs_cfi_gd_rl_tbl[2] = {
+	rs_hook_sys_getdents64,
+	rs_hook_sys_readlinkat,
+};
+
+static void rs_try_install_sct_gd64_hook(void)
+{
+	rs_syscall_fn *sct;
+
+	if (sct_gd64_active || rs_resolve_kln() < 0)
+		return;
+	sct = (rs_syscall_fn *)rs_call_kln("sys_call_table");
+	if (!sct)
+		return;
+	if (rs_install_one_sct(sct, __NR_getdents64, "__arm64_sys_getdents64",
+			       rs_hook_sys_getdents64, READ_ONCE(rs_cfi_gd_rl_tbl[0]),
+			       &orig_sys_gd64, &g_sct_gd64_slot)) {
+		sct_gd64_active = true;
+		pr_info("rs_vfs: sct_gd64 active!\n");
+	}
+}
+
+static void rs_try_install_sct_readlink_hook(void)
+{
+	rs_syscall_fn *sct;
+
+	if (sct_rl_active || rs_resolve_kln() < 0)
+		return;
+	sct = (rs_syscall_fn *)rs_call_kln("sys_call_table");
+	if (!sct)
+		return;
+	if (rs_install_one_sct(sct, __NR_readlinkat, "__arm64_sys_readlinkat",
+			       rs_hook_sys_readlinkat, READ_ONCE(rs_cfi_gd_rl_tbl[1]),
+			       &orig_sys_rl, &g_sct_rl_slot)) {
+		sct_rl_active = true;
+		pr_info("rs_vfs: sct_rl active!\n");
 	}
 }
 
@@ -4876,6 +5415,8 @@ static void rs_try_install_sct_stat_hooks(void) {}
 static void rs_try_install_sct_open_hook(void) {}
 static void rs_try_install_sct_statfs_hook(void) {}
 static void rs_try_install_sct_fstatfs_hook(void) {}
+static void rs_try_install_sct_gd64_hook(void) {}
+static void rs_try_install_sct_readlink_hook(void) {}
 static inline void rs_call_sync_rcu_tasks(void) {}
 #endif
 
@@ -4951,7 +5492,7 @@ static inline u32 rs_kstat_hash(u64 dev, u64 ino)
 u64 v = ino ^ (dev * 0x9e3779b97f4a7c15ULL);
 v ^= v >> 32;
 v *= 0xff51afd7ed558ccdULL;
-return (u32)((v ^ (v >> 32)) & RS_KSTAT_HASH_MASK);
+return (u32)((v ^ (v >> 32)) & g_kstat_mask);
 }
 
 static const struct rs_kstat_entry *rs_kstat_lookup(u64 enc_dev, u64 ino)
@@ -4959,7 +5500,7 @@ static const struct rs_kstat_entry *rs_kstat_lookup(u64 enc_dev, u64 ino)
 const struct rs_kstat_entry *ks;
 u32 b;
 
-if (!g_kstat_pool || g_kstat_count <= 0)
+if (!g_kstat_buckets || g_kstat_count <= 0)
 return NULL;
 b = rs_kstat_hash(enc_dev, ino);
 for (ks = g_kstat_buckets[b]; ks; ks = ks->next) {
@@ -5247,6 +5788,32 @@ static const struct rs_kstat_entry *rs_lookup_map_file_target(unsigned long star
 	}
 	mmap_read_unlock(mm);
 	return ks;
+}
+
+static __maybe_unused const struct rs_kstat_entry *rs_rl_match_proc_target(int dfd, const char __user *upath)
+{
+	char raw[RS_VFS_MAX_PATH];
+	char norm[RS_VFS_MAX_PATH];
+	long copied;
+	size_t nlen;
+	unsigned int target_fd = 0;
+
+	if (!upath || !in_task() || !current->mm)
+		return NULL;
+	copied = rs_strncpy_user_safe(raw, upath, sizeof(raw) - 1);
+	if (copied <= 0)
+		return NULL;
+	raw[copied < (long)sizeof(raw) ? copied : (long)sizeof(raw) - 1] = '\0';
+	nlen = rs_resolve_fn_norm(dfd, raw, norm, sizeof(norm));
+	if (rs_parse_proc_fd_path(norm, nlen, &target_fd))
+		return rs_lookup_fd_target(target_fd);
+	{
+		unsigned long mstart = 0, mend = 0;
+
+		if (rs_parse_proc_map_files(norm, nlen, &mstart, &mend))
+			return rs_lookup_map_file_target(mstart, mend);
+	}
+	return NULL;
 }
 
 static int rp_readlinkat_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -5651,6 +6218,8 @@ bool need_stx_any = need_kstat || (need_mounts && g_mount_hide_count > 0);
 bool want_open = need_path_sct && allow_sct && (mask & RS_SCT_OPEN);
 bool want_sfs = need_path_sct && allow_sct && (mask & RS_SCT_STATFS);
 bool want_fsfs = need_statfs && allow_sct && (mask & RS_SCT_STATFS);
+bool want_gd64 = (g_dir_count > 0) && allow_sct && (mask & RS_SCT_GETDENTS);
+bool want_rl = (need_kstat || need_path_sct) && allow_sct && (mask & RS_SCT_READLINK);
 bool sct_path_ready;
 bool need_open;
 bool need_lookup;
@@ -5734,9 +6303,23 @@ if (want_sfs && !sct_sfs_active)
 	rs_try_install_sct_statfs_hook();
 if (want_fsfs && !sct_fsfs_active)
 	rs_try_install_sct_fstatfs_hook();
+if (want_gd64 && !sct_gd64_active)
+	rs_try_install_sct_gd64_hook();
+if (want_rl && !sct_rl_active)
+	rs_try_install_sct_readlink_hook();
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-if (!want_fsfs && sct_fsfs_active && g_sct_fsfs_slot && orig_sys_fsfs) {
+if (!want_rl && sct_rl_active && g_sct_rl_slot && orig_sys_rl) {
+		rs_sct_write_slot(g_sct_rl_slot, rs_hook_sys_readlinkat, orig_sys_rl);
+		sct_rl_active = false;
+		g_sct_rl_slot = NULL;
+	}
+	if (!want_gd64 && sct_gd64_active && g_sct_gd64_slot && orig_sys_gd64) {
+		rs_sct_write_slot(g_sct_gd64_slot, rs_hook_sys_getdents64, orig_sys_gd64);
+		sct_gd64_active = false;
+		g_sct_gd64_slot = NULL;
+	}
+	if (!want_fsfs && sct_fsfs_active && g_sct_fsfs_slot && orig_sys_fsfs) {
 		rs_sct_write_slot(g_sct_fsfs_slot, rs_hook_sys_fstatfs, orig_sys_fsfs);
 		sct_fsfs_active = false;
 		g_sct_fsfs_slot = NULL;
@@ -5920,7 +6503,7 @@ unregister_kretprobe(&rp_statx);
 statx_registered = false;
 }
 
-if (need_kstat && !readlink_registered) {
+if (!sct_rl_active && need_kstat && !readlink_registered) {
 memset(&rp_readlinkat, 0, sizeof(rp_readlinkat));
 rp_readlinkat.kp.symbol_name = "__arm64_sys_readlinkat";
 rp_readlinkat.entry_handler = rp_readlinkat_entry;
@@ -5931,7 +6514,7 @@ if (register_kretprobe(&rp_readlinkat) == 0)
 readlink_registered = true;
 else
 pr_warn("rs_vfs: register_kretprobe(readlinkat) failed\n");
-} else if (!need_kstat && readlink_registered) {
+} else if ((sct_rl_active || !need_kstat) && readlink_registered) {
 unregister_kretprobe(&rp_readlinkat);
 readlink_registered = false;
 }
@@ -6308,10 +6891,10 @@ for_each_possible_cpu(cpu)
 se_total += READ_ONCE(per_cpu(pcpu_hit_se, cpu));
 
 return scnprintf(buffer, PAGE_SIZE,
-"mode=%s xattr=%d fa_sct=%d fa2_sct=%d prio_sct=%d pf=%d%d%d rules=%d open_rules=%d rm_dirs=%d se_types=%d swa_rules=%d zw=%d kstat_rules=%d spoof=%d open=%d lookup=%d exec=%d su=%d se=%lu swa=%d huid=%d zw_hits=%d kstat=%d mnt=%d hooks=o%d,l%d,e%d,gn%d,fa%d:%d,fa2%d:%d,gp%d:%d,io%d:%d,op%d,op2%d,nfa%d,stx%d,fs%d,st%d:%d:%d,mnt%d:%d:%d,mo%d,bl%d,vs%d,sfs%d,fsfs%d\n",
+"mode=%s xattr=%d fa_sct=%d fa2_sct=%d prio_sct=%d pf=%d%d%d rules=%d open_rules=%d rm_dirs=%d dirs=%d dadds=%d se_types=%d swa_rules=%d zw=%d kstat_rules=%d spoof=%d open=%d lookup=%d exec=%d su=%d se=%lu swa=%d huid=%d zw_hits=%d kstat=%d mnt=%d hooks=o%d,l%d,e%d,gn%d,fa%d:%d,fa2%d:%d,gp%d:%d,io%d:%d,op%d,op2%d,nfa%d,stx%d,fs%d,st%d:%d:%d,mnt%d:%d:%d,mo%d,bl%d,vs%d,sfs%d,fsfs%d,gd%d,rl%d\n",
 mode, xattr_hook_active ? 1 : 0, sct_fa_active ? 1 : 0, sct_fa2_active ? 1 : 0,
 (sct_gp_active || sct_io_active) ? 1 : 0, g_prio_fast_gp ? 1 : 0, g_prio_fast_sp ? 1 : 0, g_prio_fast_io ? 1 : 0, g_rule_count, g_open_rule_count,
-g_rm_dir_count, g_hide_count, g_swa_count, READ_ONCE(hide_zw) ? 1 : 0,
+g_rm_dir_count, g_dir_count, g_dir_add_count, g_hide_count, g_swa_count, READ_ONCE(hide_zw) ? 1 : 0,
 g_kstat_count, READ_ONCE(spoof_stat) ? 1 : 0,
 atomic_read(&hit_open), atomic_read(&hit_lookup),
 atomic_read(&hit_exec), atomic_read(&hit_su), se_total,
@@ -6326,7 +6909,7 @@ sct_io_active ? 1 : 0, ioprio_registered ? 1 : 0,
 sct_open_active ? 1 : 0, sct_open2_active ? 1 : 0, sct_nfa_active ? 1 : 0, sct_stx_active ? 1 : 0, sct_fstat_active ? 1 : 0,
 		fstatat_registered ? 1 : 0, fstat_registered ? 1 : 0, statx_registered ? 1 : 0,
 mountinfo_registered ? 1 : 0, vfsmnt_registered ? 1 : 0, vfsstat_registered ? 1 : 0,
-		mnt_ops_active ? 1 : 0, bl_hook_active ? 1 : 0, READ_ONCE(g_vfs_sct_active) ? 1 : 0, sct_sfs_active ? 1 : 0, sct_fsfs_active ? 1 : 0);
+		mnt_ops_active ? 1 : 0, bl_hook_active ? 1 : 0, READ_ONCE(g_vfs_sct_active) ? 1 : 0, sct_sfs_active ? 1 : 0, sct_fsfs_active ? 1 : 0, sct_gd64_active ? 1 : 0, sct_rl_active ? 1 : 0);
 }
 
 static int rs_spoof_stat_set(const char *val, const struct kernel_param *kp)
@@ -6496,39 +7079,93 @@ static const struct kernel_param_ops rs_sct_mask_ops = {
 module_param_cb(sct_mask, &rs_sct_mask_ops, NULL, 0600);
 module_param_cb(stats, &rs_stats_ops, NULL, 0400);
 
+static u32 rs_next_pow2_clamped(u32 n, u32 min_p2, u32 max_p2)
+{
+	u32 p = min_p2;
+
+	while (p < n && p < max_p2)
+		p <<= 1;
+	return p;
+}
+
+static int rs_alloc_vfs_tables(u32 rule_cap, u32 rm_cap, u32 kstat_cap, size_t arena_cap)
+{
+	if (arena_cap > 0) {
+		g_str_arena_cap = arena_cap;
+		g_str_arena_used = 0;
+		g_str_arena = vzalloc(arena_cap);
+		if (!g_str_arena)
+			return -ENOMEM;
+	}
+	if (rule_cap > 0) {
+		u32 hsz = rs_next_pow2_clamped(rule_cap, 256, 32768);
+
+		g_rule_cap = rule_cap;
+		g_hash_mask = hsz - 1;
+		g_pool = vzalloc(sizeof(*g_pool) * rule_cap);
+		g_buckets = vzalloc(sizeof(*g_buckets) * hsz);
+		if (!g_pool || !g_buckets)
+			return -ENOMEM;
+	}
+	if (rm_cap > 0) {
+		u32 rsz = rs_next_pow2_clamped(rm_cap, 64, 4096);
+
+		g_rm_dir_cap = rm_cap;
+		g_rm_mask = rsz - 1;
+		g_rm_dirs = vzalloc(sizeof(*g_rm_dirs) * rm_cap);
+		g_rm_buckets = vzalloc(sizeof(*g_rm_buckets) * rsz);
+		if (!g_rm_dirs || !g_rm_buckets)
+			return -ENOMEM;
+	}
+	if (kstat_cap > 0) {
+		u32 ksz = rs_next_pow2_clamped(kstat_cap, RS_KSTAT_MIN_BUCKETS, 32768);
+
+		g_kstat_cap = kstat_cap;
+		g_kstat_mask = ksz - 1;
+		g_kstat_pool = vzalloc(sizeof(*g_kstat_pool) * kstat_cap);
+		g_kstat_buckets = vzalloc(sizeof(*g_kstat_buckets) * ksz);
+		if (!g_kstat_pool || !g_kstat_buckets)
+			return -ENOMEM;
+	}
+	return 0;
+}
+
 static int rs_add_rm_dir(const char *s, bool children_only)
 {
-char norm[RS_VFS_MAX_PATH];
-size_t sl;
-int i;
-struct rs_vfs_rm_dir *d;
+	char norm[RS_VFS_MAX_PATH];
+	size_t sl, dummy = 0;
+	u32 h, b, off = 0;
+	struct rs_vfs_rm_dir *d;
 
-sl = rs_normalize_abs_path(s, norm, sizeof(norm));
-if (sl <= 1 || sl >= RS_VFS_MAX_PATH) {
-g_skipped_count++;
-return 0;
-}
-if (!g_rm_dirs) {
-g_rm_dirs = vzalloc(sizeof(*g_rm_dirs) * RS_VFS_MAX_RM_DIRS);
-if (!g_rm_dirs)
-return -ENOMEM;
-}
-for (i = 0; i < g_rm_dir_count; i++) {
-if (g_rm_dirs[i].len == sl && memcmp(g_rm_dirs[i].path, norm, sl) == 0) {
-if (!children_only)
-g_rm_dirs[i].children_only = 0;
-return 0;
-}
-}
-if (g_rm_dir_count >= RS_VFS_MAX_RM_DIRS) {
-g_skipped_count++;
-return -ENOSPC;
-}
-d = &g_rm_dirs[g_rm_dir_count++];
-memcpy(d->path, norm, sl + 1);
-d->len = (u16)sl;
-d->children_only = children_only ? 1 : 0;
-return 1;
+	sl = rs_normalize_abs_path(s, norm, sizeof(norm));
+	if (sl <= 1 || sl >= RS_VFS_MAX_PATH) {
+		g_skipped_count++;
+		return 0;
+	}
+	if (!g_rm_dirs || !g_rm_buckets)
+		return -ENOMEM;
+	h = rs_fnv1a_bounded(norm, sl, &dummy);
+	b = h & g_rm_mask;
+	for (d = g_rm_buckets[b]; d; d = d->next) {
+		if (d->hash == h && d->len == sl &&
+		    memcmp(rs_rm_dir_path(d), norm, sl) == 0) {
+			if (!children_only)
+				d->children_only = 0;
+			return 0;
+		}
+	}
+	if ((u32)g_rm_dir_count >= g_rm_dir_cap || !rs_arena_strdup(norm, sl, &off)) {
+		g_skipped_count++;
+		return -ENOSPC;
+	}
+	d = &g_rm_dirs[g_rm_dir_count++];
+	d->path_off = off;
+	d->len = (u16)sl;
+	d->children_only = children_only ? 1 : 0;
+	d->hash = h;
+	d->next = g_rm_buckets[b];
+	g_rm_buckets[b] = d;
+	return 1;
 }
 
 static void rs_copy_kstatfs(struct rs_kstatfs_spoof *dst, const struct kstatfs *src)
@@ -6680,17 +7317,14 @@ u32 b;
 
 if (match_ino == 0)
 return;
-if (!g_kstat_pool) {
-g_kstat_pool = vzalloc(sizeof(*g_kstat_pool) * RS_KSTAT_MAX);
-if (!g_kstat_pool)
+if (!g_kstat_pool || !g_kstat_buckets)
 return;
-}
 b = rs_kstat_hash(match_dev, match_ino);
 for (e = g_kstat_buckets[b]; e; e = e->next) {
 if (e->match_ino == match_ino && e->match_dev == match_dev)
 return;
 }
-if (g_kstat_count >= RS_KSTAT_MAX)
+if ((u32)g_kstat_count >= g_kstat_cap)
 return;
 
 e = &g_kstat_pool[g_kstat_count++];
@@ -6719,7 +7353,8 @@ e->next = g_kstat_buckets[b];
 g_kstat_buckets[b] = e;
 }
 
-static void rs_kstat_add_vfs(const char *src, const char *dst)
+static void rs_kstat_add_vfs(const char *src, const char *dst,
+			     dev_t *dst_dev_out, unsigned long *dst_ino_out)
 {
 struct kstat dst_st, src_st;
 struct rs_kstatfs_spoof kfs;
@@ -6729,6 +7364,10 @@ memset(&kfs, 0, sizeof(kfs));
 canon[0] = '\0';
 if (!rs_stat_kern_path(dst, 0, &dst_st, NULL, NULL, 0))
 return;
+if (dst_dev_out)
+*dst_dev_out = dst_st.dev;
+if (dst_ino_out)
+*dst_ino_out = dst_st.ino;
 if (!rs_stat_kern_path(src, LOOKUP_FOLLOW, &src_st, &kfs, canon, sizeof(canon))) {
 if (!rs_capture_non_ovl_parent(src, &src_st, &kfs))
 return;
@@ -6813,84 +7452,104 @@ if (in && in->i_sb) {
 rs_call_filp_close(df, NULL);
 }
 
-static int rs_add_rule(const char *s, const char *d, u8 flags)
+static int rs_add_rule_ex(const char *s, const char *d, u8 flags, const char *link_tgt)
 {
-char norm_s[RS_VFS_MAX_PATH];
-char norm_d[RS_VFS_MAX_PATH];
-size_t sl = 0, dl = 0, dummy = 0;
-u32 h, b;
-struct rs_vfs_rule *r;
-bool is_exec_only = (flags & RS_RULE_EXEC_ONLY) != 0;
-bool is_remove = (flags & RS_RULE_REMOVE) != 0;
+	char norm_s[RS_VFS_MAX_PATH];
+	char norm_d[RS_VFS_MAX_PATH];
+	size_t sl = 0, dl = 0, dummy = 0;
+	u32 h, b, soff = 0, doff = 0;
+	struct rs_vfs_rule *r;
+	bool is_exec_only = (flags & RS_RULE_EXEC_ONLY) != 0;
+	bool is_remove = (flags & RS_RULE_REMOVE) != 0;
 
-sl = rs_normalize_abs_path(s, norm_s, sizeof(norm_s));
-dl = (!is_remove && d) ? rs_normalize_abs_path(d, norm_d, sizeof(norm_d)) : 0;
-if (sl == 0 || sl >= RS_VFS_MAX_PATH || (!is_remove && (dl == 0 || dl >= RS_VFS_MAX_PATH))) {
-g_skipped_count++;
-return 0;
-}
-h = rs_fnv1a_bounded(norm_s, sl, &dummy);
+	sl = rs_normalize_abs_path(s, norm_s, sizeof(norm_s));
+	dl = (!is_remove && d) ? rs_normalize_abs_path(d, norm_d, sizeof(norm_d)) : 0;
+	if (sl == 0 || sl >= RS_VFS_MAX_PATH || (!is_remove && (dl == 0 || dl >= RS_VFS_MAX_PATH))) {
+		g_skipped_count++;
+		return 0;
+	}
+	if (!g_pool || !g_buckets)
+		return -ENOMEM;
+	h = rs_fnv1a_bounded(norm_s, sl, &dummy);
 
-b = h & RS_VFS_HASH_MASK;
-for (r = g_buckets[b]; r; r = r->next) {
-if (r->hash == h && r->src_len == sl && memcmp(r->src, norm_s, sl) == 0) {
-bool was_exec_only = (r->flags & RS_RULE_EXEC_ONLY) != 0;
-if (was_exec_only && !is_exec_only)
-g_open_rule_count++;
-else if (!was_exec_only && is_exec_only && g_open_rule_count > 0)
-g_open_rule_count--;
-r->flags = flags;
-if (is_remove) {
-r->dst[0] = '\0';
-r->dst_len = 0;
-r->dst_ino = 0;
-r->dst_dev = 0;
-} else {
-memcpy(r->dst, norm_d, dl + 1);
-r->dst_len = (u16)dl;
-if (is_exec_only)
-rs_lookup_dst_id(norm_d, &r->dst_ino, &r->dst_dev);
-else {
-r->dst_ino = 0;
-r->dst_dev = 0;
-rs_kstat_add_vfs(norm_s, norm_d);
-}
-}
-return 0;
-}
-}
+	b = h & g_hash_mask;
+	for (r = g_buckets[b]; r; r = r->next) {
+		if (r->hash == h && r->src_len == sl &&
+		    memcmp(rs_rule_src(r), norm_s, sl) == 0) {
+			bool was_exec_only = (r->flags & RS_RULE_EXEC_ONLY) != 0;
 
-if (g_rule_count >= RS_VFS_MAX_RULES) {
-g_skipped_count++;
-return -ENOSPC;
-}
+			if (was_exec_only && !is_exec_only)
+				g_open_rule_count++;
+			else if (!was_exec_only && is_exec_only && g_open_rule_count > 0)
+				g_open_rule_count--;
+			r->flags = flags;
+			if (is_remove) {
+				r->dst_off = 0;
+				r->dst_len = 0;
+				r->dst_ino = 0;
+				r->dst_dev = 0;
+			} else {
+				if (r->dst_len >= dl && r->dst_len > 0) {
+					memcpy(g_str_arena + r->dst_off, norm_d, dl + 1);
+				} else {
+					if (!rs_arena_strdup(norm_d, dl, &doff)) {
+						g_skipped_count++;
+						return -ENOSPC;
+					}
+					r->dst_off = doff;
+				}
+				r->dst_len = (u16)dl;
+				r->dst_ino = 0;
+				r->dst_dev = 0;
+				if (is_exec_only)
+					rs_lookup_dst_id(norm_d, &r->dst_ino, &r->dst_dev);
+				else
+					rs_kstat_add_vfs(norm_s, norm_d, &r->dst_dev, &r->dst_ino);
+			}
+			return 0;
+		}
+	}
 
-r = &g_pool[g_rule_count++];
-memcpy(r->src, norm_s, sl + 1);
-if (is_remove) {
-r->dst[0] = '\0';
-r->dst_len = 0;
-r->dst_ino = 0;
-r->dst_dev = 0;
-} else {
-memcpy(r->dst, norm_d, dl + 1);
-r->dst_len = (u16)dl;
-if (is_exec_only)
-rs_lookup_dst_id(norm_d, &r->dst_ino, &r->dst_dev);
-else {
-r->dst_ino = 0;
-r->dst_dev = 0;
-rs_kstat_add_vfs(norm_s, norm_d);
-}
-}
-r->src_len = (u16)sl;
-r->flags = flags;
-r->hash = h;
-r->next = g_buckets[b];
-g_buckets[b] = r;
-if (!is_exec_only)
-g_open_rule_count++;
-return 1;
+	if ((u32)g_rule_count >= g_rule_cap || !rs_arena_strdup(norm_s, sl, &soff)) {
+		g_skipped_count++;
+		return -ENOSPC;
+	}
+	if (!is_remove && !rs_arena_strdup(norm_d, dl, &doff)) {
+		g_skipped_count++;
+		return -ENOSPC;
+	}
+
+	r = &g_pool[g_rule_count++];
+	r->src_off = soff;
+	r->src_len = (u16)sl;
+	r->dst_off = is_remove ? 0 : doff;
+	r->dst_len = is_remove ? 0 : (u16)dl;
+	r->link_off = 0;
+	r->link_len = 0;
+	if (!is_remove && (flags & RS_RULE_SYMLINK) && link_tgt && link_tgt[0]) {
+		size_t ll = strnlen(link_tgt, RS_VFS_MAX_PATH - 1);
+		u32 loff = 0;
+
+		if (ll > 0 && rs_arena_strdup(link_tgt, ll, &loff)) {
+			r->link_off = loff;
+			r->link_len = (u16)ll;
+		}
+	}
+	r->dst_ino = 0;
+	r->dst_dev = 0;
+	if (!is_remove) {
+		if (is_exec_only)
+			rs_lookup_dst_id(norm_d, &r->dst_ino, &r->dst_dev);
+		else
+			rs_kstat_add_vfs(norm_s, norm_d, &r->dst_dev, &r->dst_ino);
+	}
+	r->flags = flags;
+	r->hash = h;
+	r->next = g_buckets[b];
+	g_buckets[b] = r;
+	if (!is_exec_only)
+		g_open_rule_count++;
+	return 1;
 }
 
 static int rs_add_hide_type(const char *name)
@@ -7005,85 +7664,426 @@ static void rs_populate_mount_hide_ids(void)
 	}
 }
 
+static void rs_count_rules_buf(const char *buf, size_t len,
+				 u32 *rule_cap_out, u32 *rm_cap_out,
+				 u32 *ovl_cap_out)
+{
+	size_t i = 0;
+	u32 rules = 0, rms = 0, ovls = 0;
+
+	while (i < len) {
+		size_t lstart = i, lend;
+
+		while (i < len && buf[i] != '\n')
+			i++;
+		lend = i;
+		if (i < len && buf[i] == '\n')
+			i++;
+		while (lstart < lend && (buf[lstart] == ' ' || buf[lstart] == '\t' ||
+					 buf[lstart] == '\r'))
+			lstart++;
+		if (lstart >= lend || buf[lstart] == '#')
+			continue;
+		if (memchr(buf + lstart, '\t', lend - lstart) == NULL)
+			continue;
+		if (strnstr(buf + lstart, "\tremove_dir", lend - lstart) ||
+		    strnstr(buf + lstart, "\treplace_dir", lend - lstart))
+			rms++;
+		else if (strnstr(buf + lstart, "\tovl_", lend - lstart))
+			ovls++;
+		else if (!strnstr(buf + lstart, "\tmount_hide", lend - lstart))
+			rules++;
+	}
+	*rule_cap_out = rules;
+	*rm_cap_out = rms;
+	*ovl_cap_out = ovls;
+}
+
+static void rs_build_dir_mods(void);
+
 static int rs_load_rules_file(const char *path)
 {
-struct file *f;
-char *buf, *p, *line;
-loff_t pos = 0;
-ssize_t n;
+	struct file *f;
+	char *buf, *p, *line;
+	loff_t pos = 0;
+	ssize_t n;
+	u32 rc = 0, rmc = 0, oc = 0;
+	int ret;
 
-if (rs_resolve_fs_syms() < 0)
-return -ENOENT;
+	if (rs_resolve_fs_syms() < 0)
+		return -ENOENT;
 
-f = rs_call_filp_open(path, O_RDONLY, 0);
-if (IS_ERR(f))
-return PTR_ERR(f);
-buf = vzalloc(RS_VFS_MAX_FILE + 1);
-if (!buf) {
-rs_call_filp_close(f, NULL);
-return -ENOMEM;
-}
-n = rs_call_kernel_read(f, buf, RS_VFS_MAX_FILE, &pos);
-rs_call_filp_close(f, NULL);
-if (n <= 0) {
-vfree(buf);
-return 0;
-}
-buf[n] = '\0';
+	f = rs_call_filp_open(path, O_RDONLY, 0);
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+	buf = vzalloc(RS_VFS_MAX_FILE + 1);
+	if (!buf) {
+		rs_call_filp_close(f, NULL);
+		return -ENOMEM;
+	}
+	n = rs_call_kernel_read(f, buf, RS_VFS_MAX_FILE, &pos);
+	rs_call_filp_close(f, NULL);
+	if (n <= 0) {
+		vfree(buf);
+		return 0;
+	}
+	buf[n] = '\0';
 
-p = buf;
-while ((line = strsep(&p, "\n")) != NULL) {
-char *q = strim(line);
-char *tab, *tab2, *tab3 = NULL;
-u8 flags = 0;
+	rs_count_rules_buf(buf, (size_t)n, &rc, &rmc, &oc);
+	ret = rs_alloc_vfs_tables(rc, rmc, rc + oc,
+				  (rc + rmc > 0) ? ((size_t)n + (size_t)(rc + rmc) * 4 + 1024) : 0);
+	if (ret < 0) {
+		vfree(buf);
+		return ret;
+	}
 
-if (!q[0] || q[0] == '#')
-continue;
-tab = strchr(q, '\t');
-if (!tab) {
-g_skipped_count++;
-continue;
-}
-*tab++ = '\0';
-tab2 = strchr(tab, '\t');
-if (tab2) {
-const char *kind;
+	p = buf;
+	while ((line = strsep(&p, "\n")) != NULL) {
+		char *q = strim(line);
+		char *tab, *tab2, *tab3 = NULL;
+		u8 flags = 0;
 
-*tab2++ = '\0';
-tab3 = strchr(tab2, '\t');
-if (tab3)
-*tab3++ = '\0';
-kind = strim(tab2);
-if (strcmp(kind, "exec") == 0)
-flags = RS_RULE_EXEC_ONLY;
-else if (strcmp(kind, "remove") == 0)
-flags = RS_RULE_REMOVE;
-else if (strcmp(kind, "remove_dir") == 0) {
-if (rs_add_rm_dir(strim(q), false) < 0)
-break;
-continue;
-} else if (strcmp(kind, "replace_dir") == 0) {
-if (rs_add_rm_dir(strim(q), true) < 0)
-break;
-continue;
-} else if (strcmp(kind, "ovl_rep") == 0) {
-rs_kstat_add_ovl(strim(q), false, tab3 ? strim(tab3) : NULL);
-continue;
-} else if (strcmp(kind, "ovl_new") == 0) {
-rs_kstat_add_ovl(strim(q), true, tab3 ? strim(tab3) : NULL);
-continue;
-} else if (strcmp(kind, "mount_hide") == 0) {
-rs_add_mount_hide(strim(q));
-continue;
-}
-}
-if (rs_add_rule(strim(q), strim(tab), flags) < 0)
-break;
-}
-vfree(buf);
+		if (!q[0] || q[0] == '#')
+			continue;
+		tab = strchr(q, '\t');
+		if (!tab) {
+			g_skipped_count++;
+			continue;
+		}
+		*tab++ = '\0';
+		tab2 = strchr(tab, '\t');
+		if (tab2) {
+			const char *kind;
+
+			*tab2++ = '\0';
+			tab3 = strchr(tab2, '\t');
+			if (tab3)
+				*tab3++ = '\0';
+			kind = strim(tab2);
+			if (strcmp(kind, "exec") == 0)
+				flags = RS_RULE_EXEC_ONLY;
+			else if (strcmp(kind, "remove") == 0)
+				flags = RS_RULE_REMOVE;
+			else if (strcmp(kind, "new") == 0)
+				flags = RS_RULE_NEW_FILE;
+			else if (strcmp(kind, "new_dir") == 0)
+				flags = RS_RULE_NEW_DIR;
+			else if (strcmp(kind, "symlink") == 0)
+				flags = RS_RULE_SYMLINK;
+			else if (strcmp(kind, "remove_dir") == 0) {
+				if (rs_add_rm_dir(strim(q), false) < 0)
+					break;
+				continue;
+			} else if (strcmp(kind, "replace_dir") == 0) {
+				if (rs_add_rm_dir(strim(q), true) < 0)
+					break;
+				continue;
+			} else if (strcmp(kind, "ovl_rep") == 0) {
+				rs_kstat_add_ovl(strim(q), false, tab3 ? strim(tab3) : NULL);
+				continue;
+			} else if (strcmp(kind, "ovl_new") == 0) {
+				rs_kstat_add_ovl(strim(q), true, tab3 ? strim(tab3) : NULL);
+				continue;
+			} else if (strcmp(kind, "mount_hide") == 0) {
+				rs_add_mount_hide(strim(q));
+				continue;
+			}
+		}
+		if (rs_add_rule_ex(strim(q), strim(tab), flags,
+				   (flags & RS_RULE_SYMLINK) && tab3 ? strim(tab3) : NULL) < 0)
+			break;
+	}
+	vfree(buf);
+	rs_build_dir_mods();
 	if (g_mount_hide_count > 0)
 		rs_populate_mount_hide_ids();
 	return 0;
+}
+
+
+static int rs_add_rule(const char *s, const char *d, u8 flags)
+{
+	return rs_add_rule_ex(s, d, flags, NULL);
+}
+
+static bool rs_dir_arena_strdup(const char *str, size_t len, u32 *off_out)
+{
+	size_t need = len + 1;
+
+	if (!g_dir_arena || need > g_dir_arena_cap ||
+	    g_dir_arena_used > g_dir_arena_cap - need)
+		return false;
+	memcpy(g_dir_arena + g_dir_arena_used, str, need);
+	*off_out = (u32)g_dir_arena_used;
+	g_dir_arena_used += need;
+	return true;
+}
+
+static bool rs_split_parent_base(const char *path, size_t len,
+				 char *parent_out, size_t psz,
+				 const char **base_out, size_t *blen_out)
+{
+	const char *slash;
+	size_t plen;
+
+	if (!path || len <= 1 || path[0] != '/')
+		return false;
+	slash = strrchr(path, '/');
+	if (!slash || slash[1] == '\0')
+		return false;
+	plen = (slash == path) ? 1 : (size_t)(slash - path);
+	if (plen >= psz)
+		return false;
+	memcpy(parent_out, path, plen);
+	parent_out[plen] = '\0';
+	*base_out = slash + 1;
+	*blen_out = len - (size_t)(slash + 1 - path);
+	return *blen_out > 0;
+}
+
+static bool rs_resolve_dir_identity(const char *dir_path,
+				    dev_t *dev_out, u64 *ino_out,
+				    u64 *spoof_ino_out, bool *is_new_dir_out)
+{
+	struct kstat st;
+	bool is_rm = false;
+	size_t dlen;
+	const struct rs_vfs_rule *r;
+
+	*is_new_dir_out = false;
+	if (rs_stat_kern_path(dir_path, LOOKUP_FOLLOW, &st, NULL, NULL, 0)) {
+		*dev_out = st.dev;
+		*ino_out = (u64)st.ino;
+		*spoof_ino_out = (u64)st.ino;
+		return true;
+	}
+	dlen = strnlen(dir_path, RS_VFS_MAX_PATH);
+	r = rs_vfs_lookup_rule_norm(dir_path, dlen, &is_rm);
+	if (!r || !(r->flags & RS_RULE_NEW_DIR))
+		return false;
+	if (!rs_stat_kern_path(rs_rule_dst(r), 0, &st, NULL, NULL, 0))
+		return false;
+	*dev_out = st.dev;
+	*ino_out = (u64)st.ino;
+	*is_new_dir_out = true;
+	{
+		const struct rs_kstat_entry *ks =
+			rs_kstat_lookup((u64)new_encode_dev(st.dev), (u64)st.ino);
+		*spoof_ino_out = (ks && ks->spoof_ino) ? ks->spoof_ino : (u64)st.ino;
+	}
+	return true;
+}
+
+static struct rs_dir_mod *rs_get_or_add_dir_mod(const char *dir_path,
+						bool wipe_stock)
+{
+	dev_t ddev = 0;
+	u64 dino = 0, s_ino = 0, enc_dev;
+	bool is_new = false;
+	u64 v;
+	u32 b, doff = 0;
+	size_t dlen;
+	struct rs_dir_mod *dm;
+
+	if (!g_dir_pool || !g_dir_buckets)
+		return NULL;
+	if (!rs_resolve_dir_identity(dir_path, &ddev, &dino, &s_ino, &is_new))
+		return NULL;
+	enc_dev = (u64)new_encode_dev(ddev);
+	v = dino ^ (enc_dev * 0x9e3779b97f4a7c15ULL);
+	v ^= v >> 32;
+	v *= 0xff51afd7ed558ccdULL;
+	b = (u32)((v ^ (v >> 32)) & g_dir_mask);
+	for (dm = g_dir_buckets[b]; dm; dm = dm->next) {
+		if (dm->dir_ino == dino && dm->dir_dev == enc_dev) {
+			if (wipe_stock)
+				dm->wipe_stock = 1;
+			return dm;
+		}
+	}
+	if ((u32)g_dir_count >= g_dir_cap)
+		return NULL;
+	dlen = strnlen(dir_path, RS_VFS_MAX_PATH - 1);
+	if (!rs_dir_arena_strdup(dir_path, dlen, &doff))
+		return NULL;
+	dm = &g_dir_pool[g_dir_count++];
+	dm->dir_dev = enc_dev;
+	dm->dir_ino = dino;
+	dm->self_spoof_ino = s_ino;
+	dm->parent_spoof_ino = 0;
+	dm->dir_off = doff;
+	dm->dir_len = (u16)dlen;
+	dm->wipe_stock = wipe_stock ? 1 : 0;
+	dm->is_staged_new_dir = is_new ? 1 : 0;
+	dm->add_count = 0;
+	dm->adds = NULL;
+	if (is_new) {
+		char pbuf[RS_VFS_MAX_PATH];
+		const char *dummy_b = NULL;
+		size_t dummy_bl = 0;
+
+		if (rs_split_parent_base(dir_path, dlen, pbuf, sizeof(pbuf),
+					 &dummy_b, &dummy_bl)) {
+			dev_t pdev = 0;
+			u64 pino = 0, psp = 0;
+			bool pnew = false;
+
+			if (rs_resolve_dir_identity(pbuf, &pdev, &pino, &psp, &pnew))
+				dm->parent_spoof_ino = psp;
+		}
+	}
+	dm->next = g_dir_buckets[b];
+	g_dir_buckets[b] = dm;
+	return dm;
+}
+
+static void rs_dir_mod_add_child(struct rs_dir_mod *dm, const char *name,
+				 size_t nlen, u8 d_type, u64 d_ino)
+{
+	struct rs_dir_add *a;
+	u32 noff = 0;
+
+	if (!dm || !g_dir_add_pool || nlen == 0 || nlen >= RS_VFS_MAX_PATH)
+		return;
+	for (a = dm->adds; a; a = a->next) {
+		if (a->name_len == nlen &&
+		    memcmp(g_dir_arena + a->name_off, name, nlen) == 0)
+			return;
+	}
+	if ((u32)g_dir_add_count >= g_dir_add_cap ||
+	    !rs_dir_arena_strdup(name, nlen, &noff))
+		return;
+	a = &g_dir_add_pool[g_dir_add_count++];
+	a->name_off = noff;
+	a->name_len = (u16)nlen;
+	a->d_type = d_type;
+	a->d_ino = d_ino;
+	a->next = dm->adds;
+	dm->adds = a;
+	dm->add_count++;
+}
+
+static u64 rs_rule_spoof_ino(const struct rs_vfs_rule *r)
+{
+	size_t dummy = 0;
+
+	if (r->dst_ino && g_kstat_count > 0) {
+		const struct rs_kstat_entry *ks =
+			rs_kstat_lookup((u64)new_encode_dev(r->dst_dev), (u64)r->dst_ino);
+		if (ks && ks->spoof_ino)
+			return ks->spoof_ino;
+	}
+	return 0x100000ULL + (u64)(rs_fnv1a_bounded(rs_rule_src(r), r->src_len, &dummy) & 0xfffffU);
+}
+
+static u8 rs_rule_dtype(const struct rs_vfs_rule *r)
+{
+	if (r->flags & RS_RULE_NEW_DIR)
+		return DT_DIR;
+	if (r->flags & RS_RULE_SYMLINK)
+		return DT_LNK;
+	return DT_REG;
+}
+
+static void rs_build_dir_mods(void)
+{
+	char parent[RS_VFS_MAX_PATH];
+	u32 dcap, acap, hsz;
+	size_t acap_bytes;
+	int i;
+	bool has_wipe = false;
+
+	if (g_rule_count <= 0 && g_rm_dir_count <= 0)
+		return;
+
+	dcap = max_t(u32, (u32)(g_rule_count + g_rm_dir_count), 16U);
+	acap = max_t(u32, (u32)g_rule_count, 16U);
+	hsz = rs_next_pow2_clamped(dcap, 64, 4096);
+	acap_bytes = (size_t)dcap * 128 + (size_t)acap * 48 + 1024;
+
+	g_dir_cap = dcap;
+	g_dir_mask = hsz - 1;
+	g_dir_add_cap = acap;
+	g_dir_arena_cap = acap_bytes;
+	g_dir_arena_used = 0;
+	g_dir_pool = vzalloc(sizeof(*g_dir_pool) * dcap);
+	g_dir_buckets = vzalloc(sizeof(*g_dir_buckets) * hsz);
+	g_dir_add_pool = vzalloc(sizeof(*g_dir_add_pool) * acap);
+	g_dir_arena = vzalloc(acap_bytes);
+	if (!g_dir_pool || !g_dir_buckets || !g_dir_add_pool || !g_dir_arena)
+		return;
+
+	for (i = 0; i < g_rule_count; i++) {
+		const struct rs_vfs_rule *r = &g_pool[i];
+
+		if (r->flags & RS_RULE_NEW_DIR)
+			(void)rs_get_or_add_dir_mod(rs_rule_src(r), false);
+	}
+
+	for (i = 0; i < g_rm_dir_count; i++) {
+		const struct rs_vfs_rm_dir *d = &g_rm_dirs[i];
+		const char *dp = rs_rm_dir_path(d);
+
+		if (d->children_only) {
+			if (rs_get_or_add_dir_mod(dp, true))
+				has_wipe = true;
+		} else {
+			const char *base = NULL;
+			size_t blen = 0;
+
+			if (rs_split_parent_base(dp, d->len, parent, sizeof(parent), &base, &blen))
+				(void)rs_get_or_add_dir_mod(parent, false);
+		}
+	}
+
+	for (i = 0; i < g_rule_count; i++) {
+		const struct rs_vfs_rule *r = &g_pool[i];
+		const char *base = NULL;
+		size_t blen = 0;
+		struct rs_dir_mod *dm;
+
+		if (r->flags & RS_RULE_EXEC_ONLY)
+			continue;
+		if (!(r->flags & (RS_RULE_REMOVE | RS_RULE_NEW_FILE | RS_RULE_NEW_DIR)))
+			continue;
+		if (!rs_split_parent_base(rs_rule_src(r), r->src_len, parent, sizeof(parent),
+					  &base, &blen))
+			continue;
+		dm = rs_get_or_add_dir_mod(parent, false);
+		if (dm && !dm->is_staged_new_dir &&
+		    (r->flags & (RS_RULE_NEW_FILE | RS_RULE_NEW_DIR)))
+			rs_dir_mod_add_child(dm, base, blen, rs_rule_dtype(r),
+					     rs_rule_spoof_ino(r));
+	}
+
+	if (has_wipe) {
+		for (i = 0; i < g_rule_count; i++) {
+			const struct rs_vfs_rule *r = &g_pool[i];
+			const char *base = NULL;
+			size_t blen = 0;
+			struct rs_dir_mod *dm;
+
+			if (r->flags & (RS_RULE_EXEC_ONLY | RS_RULE_REMOVE |
+					RS_RULE_NEW_FILE | RS_RULE_NEW_DIR))
+				continue;
+			if (!rs_split_parent_base(rs_rule_src(r), r->src_len,
+						  parent, sizeof(parent), &base, &blen))
+				continue;
+			dm = rs_get_or_add_dir_mod(parent, false);
+			if (dm && dm->wipe_stock && !dm->is_staged_new_dir)
+				rs_dir_mod_add_child(dm, base, blen, rs_rule_dtype(r),
+						     rs_rule_spoof_ino(r));
+		}
+	}
+
+	if (g_dir_count <= 0) {
+		vfree(g_dir_pool); g_dir_pool = NULL;
+		vfree(g_dir_buckets); g_dir_buckets = NULL;
+		vfree(g_dir_add_pool); g_dir_add_pool = NULL;
+		vfree(g_dir_arena); g_dir_arena = NULL;
+	} else if (g_dir_add_count <= 0) {
+		vfree(g_dir_add_pool); g_dir_add_pool = NULL;
+	}
 }
 
 static void rs_load_hide_file(const char *path)
@@ -7158,7 +8158,7 @@ kfree(old_hu);
 kfree(old_rt);
 }
 
-if (bl_hook_active || spa_hook_active || xattr_hook_active || sct_fa_active || sct_fa2_active || sct_gp_active || sct_sp_active || sct_io_active || sct_nfa_active || sct_stx_active || sct_fstat_active || sct_open_active || sct_open2_active || sct_sfs_active || sct_fsfs_active || mnt_ops_active) {
+if (bl_hook_active || spa_hook_active || xattr_hook_active || sct_fa_active || sct_fa2_active || sct_gp_active || sct_sp_active || sct_io_active || sct_nfa_active || sct_stx_active || sct_fstat_active || sct_open_active || sct_open2_active || sct_sfs_active || sct_fsfs_active || sct_gd64_active || sct_rl_active || mnt_ops_active) {
 struct rs_bl_patch_arg arg = {
 .addr1 = bl_hook_active ? g_blr_addr : NULL,
 .insn1 = g_orig_blr_insn,
@@ -7180,6 +8180,16 @@ stop_machine(rs_apply_bl_stop, &arg, NULL);
 			rs_kptr_write_slot((void **)g_mounts_show_slot, (void *)rs_hook_m_show, (void *)orig_m_show);
 			mnt_ops_active = false;
 			g_mounts_show_slot = NULL;
+		}
+		if (sct_rl_active && g_sct_rl_slot && orig_sys_rl) {
+			rs_sct_write_slot(g_sct_rl_slot, rs_hook_sys_readlinkat, orig_sys_rl);
+			sct_rl_active = false;
+			g_sct_rl_slot = NULL;
+		}
+		if (sct_gd64_active && g_sct_gd64_slot && orig_sys_gd64) {
+			rs_sct_write_slot(g_sct_gd64_slot, rs_hook_sys_getdents64, orig_sys_gd64);
+			sct_gd64_active = false;
+			g_sct_gd64_slot = NULL;
 		}
 		if (sct_fsfs_active && g_sct_fsfs_slot && orig_sys_fsfs) {
 			rs_sct_write_slot(g_sct_fsfs_slot, rs_hook_sys_fstatfs, orig_sys_fsfs);
@@ -7263,6 +8273,8 @@ stop_machine(rs_apply_bl_stop, &arg, NULL);
 		sct_open2_active = false;
 		sct_sfs_active = false;
 		sct_fsfs_active = false;
+		sct_gd64_active = false;
+		sct_rl_active = false;
 		mnt_ops_active = false;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 		g_sct_fa_slot = NULL;
@@ -7276,6 +8288,8 @@ stop_machine(rs_apply_bl_stop, &arg, NULL);
 		g_sct_open2_slot = NULL;
 		g_sct_sfs_slot = NULL;
 		g_sct_fsfs_slot = NULL;
+		g_sct_gd64_slot = NULL;
+		g_sct_rl_slot = NULL;
 		g_sct_fstat_slot = NULL;
 		g_mounts_show_slot = NULL;
 #endif
@@ -7297,6 +8311,8 @@ stop_machine(rs_apply_bl_stop, &arg, NULL);
 		orig_sys_open2 = NULL;
 		orig_sys_sfs = NULL;
 		orig_sys_fsfs = NULL;
+		orig_sys_gd64 = NULL;
+		orig_sys_rl = NULL;
 		orig_m_show = NULL;
 #endif
 if (rs_total_inflight() > 0)
@@ -7382,9 +8398,21 @@ if (g_pool) {
 vfree(g_pool);
 g_pool = NULL;
 }
+if (g_buckets) {
+vfree(g_buckets);
+g_buckets = NULL;
+}
 if (g_rm_dirs) {
 vfree(g_rm_dirs);
 g_rm_dirs = NULL;
+}
+if (g_rm_buckets) {
+vfree(g_rm_buckets);
+g_rm_buckets = NULL;
+}
+if (g_str_arena) {
+vfree(g_str_arena);
+g_str_arena = NULL;
 }
 if (g_hide_pool) {
 vfree(g_hide_pool);
@@ -7393,6 +8421,26 @@ g_hide_pool = NULL;
 if (g_kstat_pool) {
 vfree(g_kstat_pool);
 g_kstat_pool = NULL;
+}
+if (g_kstat_buckets) {
+vfree(g_kstat_buckets);
+g_kstat_buckets = NULL;
+}
+if (g_dir_pool) {
+vfree(g_dir_pool);
+g_dir_pool = NULL;
+}
+if (g_dir_buckets) {
+vfree(g_dir_buckets);
+g_dir_buckets = NULL;
+}
+if (g_dir_add_pool) {
+vfree(g_dir_add_pool);
+g_dir_add_pool = NULL;
+}
+if (g_dir_arena) {
+vfree(g_dir_arena);
+g_dir_arena = NULL;
 }
 if (g_mount_hides) {
 	vfree(g_mount_hides);
@@ -7434,11 +8482,40 @@ BUILD_BUG_ON(offsetof(struct filename, iname) != 32);
 	BUILD_BUG_ON(offsetof(struct seq_operations, show) != 24);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 	BUILD_BUG_ON(sizeof(struct rs_uapi_statfs) != 120);
+	BUILD_BUG_ON(offsetof(struct rs_dirent64, d_name) != 19);
 #endif
 
-memset(g_buckets, 0, sizeof(g_buckets));
+g_pool = NULL;
+g_buckets = NULL;
+g_rule_cap = 0;
+g_hash_mask = 0;
+g_rm_dirs = NULL;
+g_rm_buckets = NULL;
+g_rm_dir_cap = 0;
+g_rm_mask = 0;
+g_str_arena = NULL;
+g_str_arena_cap = 0;
+g_str_arena_used = 0;
+g_kstat_pool = NULL;
+g_kstat_buckets = NULL;
+g_kstat_cap = 0;
+g_kstat_mask = 0;
+g_dir_pool = NULL;
+g_dir_buckets = NULL;
+g_dir_add_pool = NULL;
+g_dir_arena = NULL;
+g_dir_arena_cap = 0;
+g_dir_arena_used = 0;
+g_dir_cap = 0;
+g_dir_mask = 0;
+g_dir_add_cap = 0;
+g_dir_count = 0;
+g_dir_add_count = 0;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+memset(g_gd_states, 0, sizeof(g_gd_states));
+g_gd_seq = 0;
+#endif
 memset(g_hide_buckets, 0, sizeof(g_hide_buckets));
-memset(g_kstat_buckets, 0, sizeof(g_kstat_buckets));
 memset(g_swa_buckets, 0, sizeof(g_swa_buckets));
 	memset(g_type_attr_buckets, 0, sizeof(g_type_attr_buckets));
 	g_swa_count = 0;
@@ -7492,6 +8569,8 @@ bl_hook_active = false;
 	sct_open2_active = false;
 	sct_sfs_active = false;
 	sct_fsfs_active = false;
+	sct_gd64_active = false;
+	sct_rl_active = false;
 	mnt_ops_active = false;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 	g_mounts_show_slot = NULL;
@@ -7502,19 +8581,35 @@ bl_hook_active = false;
 (void)rs_resolve_fs_syms();
 
 if ((rules_file && rules_file[0]) || (src_path && src_path[0] && dst_path && dst_path[0])) {
-g_pool = vzalloc(sizeof(*g_pool) * RS_VFS_MAX_RULES);
-if (!g_pool)
-return -ENOMEM;
 if (rules_file && rules_file[0]) {
 ret = rs_load_rules_file(rules_file);
 if (ret < 0)
 pr_warn("rs_vfs: load rules_file failed: %d\n", ret);
 } else {
+if (rs_alloc_vfs_tables(4, 0, 4, RS_VFS_MAX_PATH * 4) == 0)
 rs_add_rule(src_path, dst_path, 0);
 }
 if (g_rule_count <= 0) {
 vfree(g_pool);
 g_pool = NULL;
+vfree(g_buckets);
+g_buckets = NULL;
+}
+if (g_rm_dir_count <= 0) {
+vfree(g_rm_dirs);
+g_rm_dirs = NULL;
+vfree(g_rm_buckets);
+g_rm_buckets = NULL;
+}
+if (g_rule_count <= 0 && g_rm_dir_count <= 0) {
+vfree(g_str_arena);
+g_str_arena = NULL;
+}
+if (g_kstat_count <= 0) {
+vfree(g_kstat_pool);
+g_kstat_pool = NULL;
+vfree(g_kstat_buckets);
+g_kstat_buckets = NULL;
 }
 }
 
@@ -7594,7 +8689,7 @@ if (!open_registered && !lookup_registered && !exec_registered &&
 	    !getname_registered && !fa_registered && !fa2_registered &&
 	    !sct_fa_active && !sct_fa2_active && !sct_gp_active &&
 	    !sct_sp_active && !sct_io_active && !sct_nfa_active &&
-	    !sct_stx_active && !sct_fstat_active && !sct_open_active && !sct_open2_active && !sct_sfs_active && !sct_fsfs_active && !mnt_ops_active && !getprio_registered &&
+	    !sct_stx_active && !sct_fstat_active && !sct_open_active && !sct_open2_active && !sct_sfs_active && !sct_fsfs_active && !sct_gd64_active && !sct_rl_active && !mnt_ops_active && !getprio_registered &&
 	    !setprio_registered && !ioprio_registered && !fstatat_registered &&
 	    !fstat_registered && !statx_registered && !readlink_registered &&
 	    !vfs_statfs_registered && !mountinfo_registered && !vfsmnt_registered &&
