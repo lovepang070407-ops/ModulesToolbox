@@ -670,6 +670,10 @@ static bool sct_fsfs_active;
 static bool sct_gd64_active;
 static bool sct_rl_active;
 static bool mnt_ops_active;
+static bool maps_ops_active;
+static bool smaps_ops_active;
+static bool maps_kp_registered;
+static bool smaps_kp_registered;
 static bool g_prio_fast_gp;
 static bool g_prio_fast_sp;
 static bool g_prio_fast_io;
@@ -727,6 +731,10 @@ static __maybe_unused const struct rs_kstat_entry *rs_rl_match_proc_target(int d
 typedef int (*rs_seq_show_fn)(struct seq_file *m, void *v);
 static rs_seq_show_fn *g_mounts_show_slot;
 static rs_seq_show_fn orig_m_show;
+static rs_seq_show_fn *g_maps_show_slot;
+static rs_seq_show_fn orig_maps_show;
+static rs_seq_show_fn *g_smaps_show_slot;
+static rs_seq_show_fn orig_smaps_show;
 #endif
 
 static inline u32 rs_fnv1a_bounded(const char *s, size_t max_len, size_t *len_out)
@@ -5437,6 +5445,8 @@ static struct kretprobe rp_vfs_statfs;
 static struct kretprobe rp_mountinfo;
 static struct kretprobe rp_vfsmnt;
 static struct kretprobe rp_vfsstat;
+static struct kretprobe rp_show_map;
+static struct kretprobe rp_show_smap;
 
 static int rp_prio_entry_common(struct pt_regs *regs, int want_which)
 {
@@ -6061,6 +6071,136 @@ static bool rs_seq_line_is_hidden(const char *line, size_t len)
 	return false;
 }
 
+static bool rs_parse_hex_u32(const char **pp, const char *end, u32 *out)
+{
+const char *p = *pp;
+u32 v = 0;
+int digits = 0;
+
+while (p < end) {
+char c = *p;
+u32 d;
+
+if (c >= '0' && c <= '9') d = (u32)(c - '0');
+else if (c >= 'a' && c <= 'f') d = (u32)(c - 'a' + 10);
+else if (c >= 'A' && c <= 'F') d = (u32)(c - 'A' + 10);
+else break;
+v = (v << 4) | d;
+p++;
+digits++;
+}
+if (digits == 0)
+return false;
+*pp = p;
+*out = v;
+return true;
+}
+
+static bool rs_parse_dec_u64(const char **pp, const char *end, u64 *out)
+{
+const char *p = *pp;
+u64 v = 0;
+int digits = 0;
+
+while (p < end && *p >= '0' && *p <= '9') {
+v = v * 10ULL + (u64)(*p - '0');
+p++;
+digits++;
+}
+if (digits == 0)
+return false;
+*pp = p;
+*out = v;
+return true;
+}
+
+static bool rs_rewrite_maps_header(struct seq_file *m, size_t old_count)
+{
+char *line, *nl;
+const char *p, *end, *dev_start;
+size_t cur, total_len, hdr_len, tail_len, plen_end, prefix_len, pos;
+u32 dmaj = 0, dmin = 0;
+u64 ino = 0, enc_dev;
+const struct rs_kstat_entry *ks;
+bool has_nl, deleted;
+char new_hdr[RS_VFS_MAX_PATH + 192];
+int i;
+
+if (!m || !m->buf || m->count >= m->size || m->count <= old_count)
+return false;
+cur = m->count;
+line = m->buf + old_count;
+total_len = cur - old_count;
+nl = memchr(line, '\n', total_len);
+has_nl = (nl != NULL);
+hdr_len = has_nl ? (size_t)(nl - line + 1) : total_len;
+tail_len = total_len - hdr_len;
+if (hdr_len < 32)
+return false;
+
+p = line;
+end = line + hdr_len;
+for (i = 0; i < 3; i++) {
+while (p < end && *p != ' ' && *p != '\n') p++;
+while (p < end && *p == ' ') p++;
+if (p >= end)
+return false;
+}
+dev_start = p;
+if (!rs_parse_hex_u32(&p, end, &dmaj) || p >= end || *p != ':')
+return false;
+p++;
+if (!rs_parse_hex_u32(&p, end, &dmin))
+return false;
+while (p < end && *p == ' ') p++;
+if (!rs_parse_dec_u64(&p, end, &ino) || ino == 0)
+return false;
+
+enc_dev = (u64)new_encode_dev(MKDEV(dmaj, dmin));
+ks = rs_kstat_lookup(enc_dev, ino);
+if (!ks || ks->orig_src_len == 0)
+return false;
+
+plen_end = has_nl ? (hdr_len - 1) : hdr_len;
+deleted = (plen_end >= 10 && memcmp(line + plen_end - 10, " (deleted)", 10) == 0);
+
+prefix_len = (size_t)(dev_start - line);
+if (prefix_len + 128 + ks->orig_src_len + 16 >= sizeof(new_hdr))
+return false;
+memcpy(new_hdr, line, prefix_len);
+pos = prefix_len;
+pos += (size_t)scnprintf(new_hdr + pos, sizeof(new_hdr) - pos,
+ "%02x:%02x %llu",
+ MAJOR((dev_t)ks->spoof_dev),
+ MINOR((dev_t)ks->spoof_dev),
+ (unsigned long long)ks->spoof_ino);
+if (pos < 73) {
+while (pos < 73 && pos + 1 < sizeof(new_hdr))
+new_hdr[pos++] = ' ';
+} else if (pos + 1 < sizeof(new_hdr)) {
+new_hdr[pos++] = ' ';
+}
+memcpy(new_hdr + pos, ks->orig_src, ks->orig_src_len);
+pos += ks->orig_src_len;
+if (deleted) {
+memcpy(new_hdr + pos, " (deleted)", 10);
+pos += 10;
+}
+if (has_nl)
+new_hdr[pos++] = '\n';
+
+if (old_count + pos + tail_len > m->size) {
+m->count = m->size;
+return true;
+}
+if (tail_len > 0 && pos != hdr_len)
+memmove(m->buf + old_count + pos, m->buf + old_count + hdr_len, tail_len);
+memcpy(m->buf + old_count, new_hdr, pos);
+m->count = old_count + pos + tail_len;
+atomic_inc(&hit_kstat);
+return true;
+}
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 static __maybe_unused noinline int rs_hook_m_show(struct seq_file *m, void *v)
 {
@@ -6136,8 +6276,112 @@ static bool rs_try_install_mnt_ops_hook(void)
 	pr_info("rs_vfs: mounts_op.show zero-trap hook active!\n");
 	return true;
 }
+
+static __maybe_unused noinline int rs_hook_maps_show(struct seq_file *m, void *v)
+{
+atomic_long_t *inf = rs_inflight_enter();
+size_t old_count;
+int rv;
+
+if (unlikely(!READ_ONCE(spoof_stat) || g_kstat_count <= 0 || !m ||
+     !in_task() || !current->mm ||
+     (from_kuid(&init_user_ns, current_uid()) % 100000U) < 10000U)) {
+rv = orig_maps_show(m, v);
+rs_inflight_exit(inf);
+return rv;
+}
+old_count = m->count;
+rv = orig_maps_show(m, v);
+if (likely(rv == 0))
+(void)rs_rewrite_maps_header(m, old_count);
+rs_inflight_exit(inf);
+return rv;
+}
+
+static __maybe_unused noinline int rs_hook_smaps_show(struct seq_file *m, void *v)
+{
+atomic_long_t *inf = rs_inflight_enter();
+size_t old_count;
+int rv;
+
+if (unlikely(!READ_ONCE(spoof_stat) || g_kstat_count <= 0 || !m ||
+     !in_task() || !current->mm ||
+     (from_kuid(&init_user_ns, current_uid()) % 100000U) < 10000U)) {
+rv = orig_smaps_show(m, v);
+rs_inflight_exit(inf);
+return rv;
+}
+old_count = m->count;
+rv = orig_smaps_show(m, v);
+if (likely(rv == 0))
+(void)rs_rewrite_maps_header(m, old_count);
+rs_inflight_exit(inf);
+return rv;
+}
+
+static __maybe_unused rs_seq_show_fn rs_cfi_maps_tbl[2] = {
+rs_hook_maps_show,
+rs_hook_smaps_show,
+};
+
+static bool rs_install_seq_show_ops(const char *sym, rs_seq_show_fn hook_fn,
+    rs_seq_show_fn cfi_ref,
+    rs_seq_show_fn *orig_out,
+    rs_seq_show_fn **slot_out)
+{
+struct seq_operations *ops;
+void *cur_start = NULL, *cur_stop = NULL, *cur_next = NULL;
+rs_seq_show_fn cur_show = NULL;
+
+if (rs_resolve_kln() < 0)
+return false;
+ops = (struct seq_operations *)rs_call_kln(sym);
+if (!ops)
+return false;
+if (copy_from_kernel_nofault(&cur_start, &ops->start, sizeof(cur_start)) != 0 ||
+    copy_from_kernel_nofault(&cur_stop, &ops->stop, sizeof(cur_stop)) != 0 ||
+    copy_from_kernel_nofault(&cur_next, &ops->next, sizeof(cur_next)) != 0 ||
+    copy_from_kernel_nofault(&cur_show, &ops->show, sizeof(cur_show)) != 0 ||
+    !cur_start || !cur_stop || !cur_next || !cur_show)
+return false;
+#ifdef RS_HAVE_KCFI
+{
+u32 k_cfi = 0, m_cfi = 0;
+
+if (copy_from_kernel_nofault(&k_cfi, (const char *)cur_show - 4, 4) != 0)
+return false;
+m_cfi = *(const u32 *)((const char *)cfi_ref - 4);
+if (k_cfi != m_cfi) {
+pr_info("rs_vfs: %s.show cfi mismatch k=%08x m=%08x\n", sym, k_cfi, m_cfi);
+return false;
+}
+}
+#endif
+WRITE_ONCE(*orig_out, cur_show);
+smp_wmb();
+if (!rs_kptr_write_slot((void **)&ops->show, (void *)cur_show, (void *)hook_fn))
+return false;
+*slot_out = &ops->show;
+pr_info("rs_vfs: %s.show zero-trap hook active!\n", sym);
+return true;
+}
+
+static void rs_try_install_maps_ops_hooks(void)
+{
+if (!maps_ops_active &&
+    rs_install_seq_show_ops("proc_pid_maps_op", rs_hook_maps_show,
+    READ_ONCE(rs_cfi_maps_tbl[0]),
+    &orig_maps_show, &g_maps_show_slot))
+maps_ops_active = true;
+if (!smaps_ops_active &&
+    rs_install_seq_show_ops("proc_pid_smaps_op", rs_hook_smaps_show,
+    READ_ONCE(rs_cfi_maps_tbl[1]),
+    &orig_smaps_show, &g_smaps_show_slot))
+smaps_ops_active = true;
+}
 #else
 static inline bool rs_try_install_mnt_ops_hook(void) { return false; }
+static inline void rs_try_install_maps_ops_hooks(void) {}
 #endif
 
 static int rp_seq_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -6157,6 +6401,36 @@ m->count = d->old_count;
 atomic_inc(&hit_mount);
 }
 return 0;
+}
+
+static int rp_maps_seq_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct rs_seq_data *d = (struct rs_seq_data *)ri->data;
+	struct seq_file *m;
+	u32 uid;
+
+	d->m = NULL;
+	d->old_count = 0;
+	if (!READ_ONCE(spoof_stat) || g_kstat_count <= 0 || !in_task() || !current->mm)
+		return 1;
+	uid = from_kuid(&init_user_ns, current_uid());
+	if ((uid % 100000U) < 10000U)
+		return 1;
+	m = (struct seq_file *)regs->regs[0];
+	if (!m)
+		return 1;
+	d->m = m;
+	d->old_count = m->count;
+	return 0;
+}
+
+static int rp_maps_seq_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct rs_seq_data *d = (struct rs_seq_data *)ri->data;
+
+	if (d->m && regs_return_value(regs) == 0)
+		(void)rs_rewrite_maps_header(d->m, d->old_count);
+	return 0;
 }
 
 static struct kprobe kp_se = {
@@ -6537,13 +6811,53 @@ vfs_statfs_registered = false;
 
 if (need_mounts && allow_sct && !mnt_ops_active)
 		rs_try_install_mnt_ops_hook();
+if (need_kstat && allow_sct && (!maps_ops_active || !smaps_ops_active))
+	rs_try_install_maps_ops_hooks();
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 	if ((!need_mounts || !allow_sct) && mnt_ops_active && g_mounts_show_slot && orig_m_show) {
 		rs_kptr_write_slot((void **)g_mounts_show_slot, (void *)rs_hook_m_show, (void *)orig_m_show);
 		mnt_ops_active = false;
 		g_mounts_show_slot = NULL;
 	}
+	if ((!need_kstat || !allow_sct) && maps_ops_active && g_maps_show_slot && orig_maps_show) {
+		rs_kptr_write_slot((void **)g_maps_show_slot, (void *)rs_hook_maps_show, (void *)orig_maps_show);
+		maps_ops_active = false;
+		g_maps_show_slot = NULL;
+	}
+	if ((!need_kstat || !allow_sct) && smaps_ops_active && g_smaps_show_slot && orig_smaps_show) {
+		rs_kptr_write_slot((void **)g_smaps_show_slot, (void *)rs_hook_smaps_show, (void *)orig_smaps_show);
+		smaps_ops_active = false;
+		g_smaps_show_slot = NULL;
+	}
 #endif
+
+if (!maps_ops_active && need_kstat && !maps_kp_registered) {
+	memset(&rp_show_map, 0, sizeof(rp_show_map));
+	rp_show_map.kp.symbol_name = "show_map";
+	rp_show_map.entry_handler = rp_maps_seq_entry;
+	rp_show_map.handler = rp_maps_seq_ret;
+	rp_show_map.data_size = sizeof(struct rs_seq_data);
+	rp_show_map.maxactive = 32;
+	if (register_kretprobe(&rp_show_map) == 0)
+		maps_kp_registered = true;
+} else if ((maps_ops_active || !need_kstat) && maps_kp_registered) {
+	unregister_kretprobe(&rp_show_map);
+	maps_kp_registered = false;
+}
+
+if (!smaps_ops_active && need_kstat && !smaps_kp_registered) {
+	memset(&rp_show_smap, 0, sizeof(rp_show_smap));
+	rp_show_smap.kp.symbol_name = "show_smap";
+	rp_show_smap.entry_handler = rp_maps_seq_entry;
+	rp_show_smap.handler = rp_maps_seq_ret;
+	rp_show_smap.data_size = sizeof(struct rs_seq_data);
+	rp_show_smap.maxactive = 32;
+	if (register_kretprobe(&rp_show_smap) == 0)
+		smaps_kp_registered = true;
+} else if ((smaps_ops_active || !need_kstat) && smaps_kp_registered) {
+	unregister_kretprobe(&rp_show_smap);
+	smaps_kp_registered = false;
+}
 
 	if (!mnt_ops_active && need_mounts && !mountinfo_registered) {
 memset(&rp_mountinfo, 0, sizeof(rp_mountinfo));
@@ -6891,7 +7205,7 @@ for_each_possible_cpu(cpu)
 se_total += READ_ONCE(per_cpu(pcpu_hit_se, cpu));
 
 return scnprintf(buffer, PAGE_SIZE,
-"mode=%s xattr=%d fa_sct=%d fa2_sct=%d prio_sct=%d pf=%d%d%d rules=%d open_rules=%d rm_dirs=%d dirs=%d dadds=%d se_types=%d swa_rules=%d zw=%d kstat_rules=%d spoof=%d open=%d lookup=%d exec=%d su=%d se=%lu swa=%d huid=%d zw_hits=%d kstat=%d mnt=%d hooks=o%d,l%d,e%d,gn%d,fa%d:%d,fa2%d:%d,gp%d:%d,io%d:%d,op%d,op2%d,nfa%d,stx%d,fs%d,st%d:%d:%d,mnt%d:%d:%d,mo%d,bl%d,vs%d,sfs%d,fsfs%d,gd%d,rl%d\n",
+"mode=%s xattr=%d fa_sct=%d fa2_sct=%d prio_sct=%d pf=%d%d%d rules=%d open_rules=%d rm_dirs=%d dirs=%d dadds=%d se_types=%d swa_rules=%d zw=%d kstat_rules=%d spoof=%d open=%d lookup=%d exec=%d su=%d se=%lu swa=%d huid=%d zw_hits=%d kstat=%d mnt=%d hooks=o%d,l%d,e%d,gn%d,fa%d:%d,fa2%d:%d,gp%d:%d,io%d:%d,op%d,op2%d,nfa%d,stx%d,fs%d,st%d:%d:%d,mnt%d:%d:%d,mo%d,bl%d,vs%d,sfs%d,fsfs%d,gd%d,rl%d,mp%d:%d,sm%d:%d\n",
 mode, xattr_hook_active ? 1 : 0, sct_fa_active ? 1 : 0, sct_fa2_active ? 1 : 0,
 (sct_gp_active || sct_io_active) ? 1 : 0, g_prio_fast_gp ? 1 : 0, g_prio_fast_sp ? 1 : 0, g_prio_fast_io ? 1 : 0, g_rule_count, g_open_rule_count,
 g_rm_dir_count, g_dir_count, g_dir_add_count, g_hide_count, g_swa_count, READ_ONCE(hide_zw) ? 1 : 0,
@@ -6909,7 +7223,7 @@ sct_io_active ? 1 : 0, ioprio_registered ? 1 : 0,
 sct_open_active ? 1 : 0, sct_open2_active ? 1 : 0, sct_nfa_active ? 1 : 0, sct_stx_active ? 1 : 0, sct_fstat_active ? 1 : 0,
 		fstatat_registered ? 1 : 0, fstat_registered ? 1 : 0, statx_registered ? 1 : 0,
 mountinfo_registered ? 1 : 0, vfsmnt_registered ? 1 : 0, vfsstat_registered ? 1 : 0,
-		mnt_ops_active ? 1 : 0, bl_hook_active ? 1 : 0, READ_ONCE(g_vfs_sct_active) ? 1 : 0, sct_sfs_active ? 1 : 0, sct_fsfs_active ? 1 : 0, sct_gd64_active ? 1 : 0, sct_rl_active ? 1 : 0);
+		mnt_ops_active ? 1 : 0, bl_hook_active ? 1 : 0, READ_ONCE(g_vfs_sct_active) ? 1 : 0, sct_sfs_active ? 1 : 0, sct_fsfs_active ? 1 : 0, sct_gd64_active ? 1 : 0, sct_rl_active ? 1 : 0, maps_ops_active ? 1 : 0, maps_kp_registered ? 1 : 0, smaps_ops_active ? 1 : 0, smaps_kp_registered ? 1 : 0);
 }
 
 static int rs_spoof_stat_set(const char *val, const struct kernel_param *kp)
@@ -8158,7 +8472,7 @@ kfree(old_hu);
 kfree(old_rt);
 }
 
-if (bl_hook_active || spa_hook_active || xattr_hook_active || sct_fa_active || sct_fa2_active || sct_gp_active || sct_sp_active || sct_io_active || sct_nfa_active || sct_stx_active || sct_fstat_active || sct_open_active || sct_open2_active || sct_sfs_active || sct_fsfs_active || sct_gd64_active || sct_rl_active || mnt_ops_active) {
+if (bl_hook_active || spa_hook_active || xattr_hook_active || sct_fa_active || sct_fa2_active || sct_gp_active || sct_sp_active || sct_io_active || sct_nfa_active || sct_stx_active || sct_fstat_active || sct_open_active || sct_open2_active || sct_sfs_active || sct_fsfs_active || sct_gd64_active || sct_rl_active || mnt_ops_active || maps_ops_active || smaps_ops_active) {
 struct rs_bl_patch_arg arg = {
 .addr1 = bl_hook_active ? g_blr_addr : NULL,
 .insn1 = g_orig_blr_insn,
@@ -8176,6 +8490,16 @@ int retry = 0;
 if (arg.addr1 || arg.addr2 || arg.addr3)
 stop_machine(rs_apply_bl_stop, &arg, NULL);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+		if (smaps_ops_active && g_smaps_show_slot && orig_smaps_show) {
+			rs_kptr_write_slot((void **)g_smaps_show_slot, (void *)rs_hook_smaps_show, (void *)orig_smaps_show);
+			smaps_ops_active = false;
+			g_smaps_show_slot = NULL;
+		}
+		if (maps_ops_active && g_maps_show_slot && orig_maps_show) {
+			rs_kptr_write_slot((void **)g_maps_show_slot, (void *)rs_hook_maps_show, (void *)orig_maps_show);
+			maps_ops_active = false;
+			g_maps_show_slot = NULL;
+		}
 		if (mnt_ops_active && g_mounts_show_slot && orig_m_show) {
 			rs_kptr_write_slot((void **)g_mounts_show_slot, (void *)rs_hook_m_show, (void *)orig_m_show);
 			mnt_ops_active = false;
@@ -8276,6 +8600,8 @@ stop_machine(rs_apply_bl_stop, &arg, NULL);
 		sct_gd64_active = false;
 		sct_rl_active = false;
 		mnt_ops_active = false;
+		maps_ops_active = false;
+		smaps_ops_active = false;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 		g_sct_fa_slot = NULL;
 		g_sct_fa2_slot = NULL;
@@ -8292,6 +8618,8 @@ stop_machine(rs_apply_bl_stop, &arg, NULL);
 		g_sct_rl_slot = NULL;
 		g_sct_fstat_slot = NULL;
 		g_mounts_show_slot = NULL;
+		g_maps_show_slot = NULL;
+		g_smaps_show_slot = NULL;
 #endif
 		synchronize_rcu();
 		rs_call_sync_rcu_tasks();
@@ -8314,6 +8642,8 @@ stop_machine(rs_apply_bl_stop, &arg, NULL);
 		orig_sys_gd64 = NULL;
 		orig_sys_rl = NULL;
 		orig_m_show = NULL;
+		orig_maps_show = NULL;
+		orig_smaps_show = NULL;
 #endif
 if (rs_total_inflight() > 0)
 pr_warn("rs_vfs: unloading with inflight=%ld\n", rs_total_inflight());
@@ -8325,6 +8655,14 @@ swa_registered = false;
 if (se_registered) {
 unregister_kprobe(&kp_se);
 se_registered = false;
+}
+if (smaps_kp_registered) {
+unregister_kretprobe(&rp_show_smap);
+smaps_kp_registered = false;
+}
+if (maps_kp_registered) {
+unregister_kretprobe(&rp_show_map);
+maps_kp_registered = false;
 }
 if (vfsstat_registered) {
 unregister_kretprobe(&rp_vfsstat);
@@ -8572,9 +8910,17 @@ bl_hook_active = false;
 	sct_gd64_active = false;
 	sct_rl_active = false;
 	mnt_ops_active = false;
+	maps_ops_active = false;
+	smaps_ops_active = false;
+	maps_kp_registered = false;
+	smaps_kp_registered = false;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 	g_mounts_show_slot = NULL;
 	orig_m_show = NULL;
+	g_maps_show_slot = NULL;
+	orig_maps_show = NULL;
+	g_smaps_show_slot = NULL;
+	orig_smaps_show = NULL;
 #endif
 	g_swa_ids_ready = false;
 
@@ -8689,7 +9035,7 @@ if (!open_registered && !lookup_registered && !exec_registered &&
 	    !getname_registered && !fa_registered && !fa2_registered &&
 	    !sct_fa_active && !sct_fa2_active && !sct_gp_active &&
 	    !sct_sp_active && !sct_io_active && !sct_nfa_active &&
-	    !sct_stx_active && !sct_fstat_active && !sct_open_active && !sct_open2_active && !sct_sfs_active && !sct_fsfs_active && !sct_gd64_active && !sct_rl_active && !mnt_ops_active && !getprio_registered &&
+	    !sct_stx_active && !sct_fstat_active && !sct_open_active && !sct_open2_active && !sct_sfs_active && !sct_fsfs_active && !sct_gd64_active && !sct_rl_active && !mnt_ops_active && !maps_ops_active && !smaps_ops_active && !maps_kp_registered && !smaps_kp_registered && !getprio_registered &&
 	    !setprio_registered && !ioprio_registered && !fstatat_registered &&
 	    !fstat_registered && !statx_registered && !readlink_registered &&
 	    !vfs_statfs_registered && !mountinfo_registered && !vfsmnt_registered &&
