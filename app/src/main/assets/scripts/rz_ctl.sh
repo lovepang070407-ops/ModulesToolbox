@@ -1181,7 +1181,7 @@ emit_vfs_rule_with_aliases() {
     printf '%s\t%s\n' "$_er" "$_ed" >> "$VFS_RULES"
   fi
   case "$_ek" in
-    new|new_dir) printf '%s\n' "$_er" >> "$VFS_NEW_LIST" ;;
+    new|new_dir|new_symlink) printf '%s\n' "$_er" >> "$VFS_NEW_LIST" ;;
   esac
   case "$_er" in
     /system/product/*|/system/vendor/*|/system/system_ext/*|/system/odm/*)
@@ -1190,7 +1190,7 @@ emit_vfs_rule_with_aliases() {
       elif [ -n "$_ek" ]; then printf '%s\t%s\t%s\n' "$_eal" "$_ed" "$_ek" >> "$VFS_RULES"
       else printf '%s\t%s\n' "$_eal" "$_ed" >> "$VFS_RULES"; fi
       case "$_ek" in
-        new|new_dir) printf '%s\n' "$_eal" >> "$VFS_NEW_LIST" ;;
+        new|new_dir|new_symlink) printf '%s\n' "$_eal" >> "$VFS_NEW_LIST" ;;
       esac ;;
     /product/*|/vendor/*|/system_ext/*|/odm/*)
       _eal="/system${_er}"
@@ -1198,7 +1198,7 @@ emit_vfs_rule_with_aliases() {
       elif [ -n "$_ek" ]; then printf '%s\t%s\t%s\n' "$_eal" "$_ed" "$_ek" >> "$VFS_RULES"
       else printf '%s\t%s\n' "$_eal" "$_ed" >> "$VFS_RULES"; fi
       case "$_ek" in
-        new|new_dir) printf '%s\n' "$_eal" >> "$VFS_NEW_LIST" ;;
+        new|new_dir|new_symlink) printf '%s\n' "$_eal" >> "$VFS_NEW_LIST" ;;
       esac ;;
   esac
 }
@@ -1226,7 +1226,11 @@ emit_vfs_file_rule() {
     if _eo_st=$(stage_vfs_symlink "$_eo_f" "$_eo_rel" "$_eo_ctx"); then
       _eo_dst="$_eo_st"
     fi
-    emit_vfs_rule_with_aliases "$_eo_rel" "$_eo_dst" "symlink" "$_eo_lt"
+    if is_stock_exists "$_eo_rel"; then
+      emit_vfs_rule_with_aliases "$_eo_rel" "$_eo_dst" "symlink" "$_eo_lt"
+    else
+      emit_vfs_rule_with_aliases "$_eo_rel" "$_eo_dst" "new_symlink" "$_eo_lt"
+    fi
     return 0
   fi
   [ -f "$_eo_f" ] || return 0

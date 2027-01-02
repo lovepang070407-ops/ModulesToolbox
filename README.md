@@ -19,13 +19,14 @@
    - 支持 Deflate 与 XZ 模块包安装；内置兼容 **BusyBox `ash`**（含常用命令垫片）的模块脚本执行环境（`customize.sh` / `action.sh` / `post-fs-data.sh` / `service.sh` / `sepolicy.rule`）及 **KernelSU 兼容 WebUI**。
 
 2. **纯 VFS 无挂载引擎（支持 `VFS` / `OFS` / `VFS+OFS`）**
-   - 动态紧凑规则池，突破静态数量限制，原生支持**替换、新增文件、全新目录、符号链接与删除/整目录替换**；
+   - 动态紧凑规则池，突破静态数量限制，原生支持**替换、新增文件、全新目录、新增/替换符号链接 (`new_symlink`) 与删除/整目录替换**；
    - 支持原厂 SELinux 上下文继承与透明镜像（非 Root 应用可直接访问，无视 F2FS `casefold` 导致的 OverlayFS 限制）；
-   - 支持目录项合并/过滤、`stat`/`statfs`/`readlink` 与 `/proc/*/maps`、`/proc/*/smaps` 映射元数据一致性还原。
+   - 256 桶动态 `getdents64` 状态哈希表（最高 4096 并发目录 FD，杜绝槽位挤出死循环）；
+   - 全链路元数据还原：覆盖 `stat`/`statfs`/`readlink`、`getxattr`/`lgetxattr`/`listxattr`/`llistxattr`（自动适配 `5.10~6.18` `vfs_getxattr` 签名）、`STATX_MNT_ID`（动态探测 `mnt_id` 偏移 + `mnt_ns` 无锁缓存）、`/proc/*/fdinfo/<fd>`（直读改写，兼容分块读与 `pread64`）及 `/proc/*/maps`、`/proc/*/smaps`。
 
 3. **内核级隐身与实时防护**
-   - 支持 **`none` / `bl_fast` / `kprobe`** 三档 SELinux 隐身模式（6.1+ 优先零陷阱路径）；
-   - 支持实时开关：**零宽字符路径拦截 (`hide_zw`)**、**UID 探测隐藏 (`hide_uids`)**、**属性与映射特征伪造 (`spoof_stat`)**、**模块挂载隐身 (`hide_mounts`)**，以及按需开启的框架预编译痕迹隐藏。
+   - 支持 **`none` / `bl_fast` / `kprobe`** 三档 SELinux 隐身模式（6.1+ 优先零陷阱路径，512B 栈缓冲降分配，`kretprobe.maxactive` 扩容至 128/256 并导出 `nmissed` 统计）；
+   - 支持实时开关：**零宽/4 字节可忽略码点与路径拦截 (`hide_zw`，覆盖 `U+FE00..FE0F`、Plane 14 Tag/VS17..256、`ſ`/`K` casefold 及 `mkdirat`/`unlinkat`/`renameat*`/`fchmodat*`/`utimensat`/`*xattr`)**、**UID 探测隐藏 (`hide_uids`)**、**属性与映射特征伪造 (`spoof_stat`)**、**模块挂载隐身 (`hide_mounts`，Linux 6.8+ 自动启用 `statmount`/`listmount` 零陷阱过滤)**，以及按需开启的框架预编译痕迹隐藏。
 
 4. **白名单制 App SU 授权与实用工具**
    - 在 **「授权」** 页按 UID 精确开关 Root 权限，无需弹窗，未授权应用不可见；工具箱自身走底层 Bootstrap SU，互不锁死。
@@ -45,8 +46,8 @@ Combining a bilingual Material 3 app with runtime policy patching (`rz_sepolicy.
 ### Key Features
 
 - **Zygisk / Zygisk Next & Module Lifecycle**: Dual-ABI standalone NyaZygisk (Agent & Ptrace modes) with soft reboot; Deflate/XZ zip installer; BusyBox `ash` compatible script sandbox (`customize.sh`, `action.sh`, `post-fs-data.sh`, `service.sh`, `sepolicy.rule`); and KernelSU-compatible WebUI.
-- **Pure-VFS Mountless Engine (`VFS` / `OFS` / `VFS+OFS`)**: Dynamic rule pools supporting replacements, new files/directories, symlinks, and removals/directory overrides without requiring OverlayFS; automatic stock SELinux context inheritance; directory entry merging/filtering; and consistent `stat`/`statfs`/`readlink`/`maps`/`smaps` metadata restoration.
-- **Kernel Stealth & Live Guards**: Switchable **`none` / `bl_fast` / `kprobe`** SELinux stealth modes (zero-trap fast paths on 6.1+), plus live toggles for zero-width path guard (`hide_zw`), UID probing stealth (`hide_uids`), stat/maps spoofing (`spoof_stat`), mount hiding (`hide_mounts`), and optional `dex2oat` staging.
+- **Pure-VFS Mountless Engine (`VFS` / `OFS` / `VFS+OFS`)**: Dynamic rule pools supporting replacements, new files/directories, new/replaced symlinks, and removals/directory overrides without requiring OverlayFS; dynamic 256-bucket `getdents64` state table (up to 4096 concurrent dir FDs); automatic stock SELinux context inheritance; and consistent restoration across `stat`/`statfs`/`readlink`, `*xattr` (auto-adapted for `5.10~6.18`), `STATX_MNT_ID` (dynamic `mnt_id` offset + lockless `mnt_ns` cache), `/proc/*/fdinfo/<fd>`, and `/proc/*/maps`/`smaps`.
+- **Kernel Stealth & Live Guards**: Switchable **`none` / `bl_fast` / `kprobe`** SELinux stealth modes (6.1+ zero-trap fast paths, 512B stack buffers, raised `maxactive` 128/256 with `nmissed` stats), plus live toggles for extended zero-width/4-byte-ignorable/casefold path guard (`hide_zw`, covering `mkdirat`/`unlinkat`/`renameat*`/`fchmodat*`/`utimensat`/`*xattr`), UID probing stealth (`hide_uids`), stat/maps/fdinfo spoofing (`spoof_stat`), mount hiding (`hide_mounts`, including Linux 6.8+ `statmount`/`listmount` filtering), and optional `dex2oat` staging.
 - **Whitelist SU & Diagnostics**: Popup-free per-UID SU access decoupled from bootstrap SU; bundled stealth `resetprop-rs`; built-in Root Terminal; Quick Reboot menu; flight-recorder trace log; diagnostic report export; experimental A/B toggles; and GKI `5.10` ~ `6.18` KMI support.
 
 ---
